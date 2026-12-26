@@ -321,6 +321,12 @@ class PyArray : public nanobind::object {
       xla::PjRtClient::HostBufferSemantics host_buffer_semantics,
       bool jax_enable_x64, std::optional<xla::Layout> layout);
 
+  static absl::StatusOr<PyArray> SingleDevicePut(
+      nanobind::handle x, const PyDevice* dst_device, nanobind::object aval,
+      nanobind::object sharding, bool committed, bool force_copy,
+      xla::PjRtClient::HostBufferSemantics host_buffer_semantics,
+      bool jax_enable_x64, bool explicit_transfer_scope);
+
   static absl::StatusOr<PyArray> ReorderShards(
       PyArray x, nanobind::object dst_sharding,
       xla::ifrt::ArrayCopySemantics array_copy_semantics);

@@ -45,7 +45,7 @@ ifrt_programs = _xla.ifrt_programs
 # Please suffix the version number with a brief description of your change
 # in a comment. The goal here is to force a merge conflict if two changes
 # attempt to grab the same version number.
-_version = 541  # Bind the new autotune cache DebugOptions fields
+_version = 542  # Add single_device_put fastpath
 
 # An internal increasing version number for protecting jaxlib code against
 # xla changes.
@@ -560,6 +560,7 @@ batched_copy_array_to_devices_with_sharding = (
     _xla.batched_copy_array_to_devices_with_sharding
 )
 batched_device_put = _xla.batched_device_put
+single_device_put = _xla.single_device_put
 batched_copy_to_host_async = _xla.batched_copy_to_host_async
 reorder_shards = _xla.reorder_shards
 batched_block_until_ready = _xla.batched_block_until_ready

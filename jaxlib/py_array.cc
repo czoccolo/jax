@@ -31,6 +31,7 @@ limitations under the License.
 #include <new>
 #include <numeric>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <thread>  // NOLINT
@@ -418,10 +419,12 @@ struct ShapedArrayCacheKey {
   std::vector<int64_t> dims;
   ifrt::DType dtype{ifrt::DType::kInvalid};
   bool weak_type;
+  bool is_pinned_host = false;
 
   template <typename H>
   friend H AbslHashValue(H h, const ShapedArrayCacheKey& value) {
-    return H::combine(std::move(h), value.dims, value.dtype, value.weak_type);
+    return H::combine(std::move(h), value.dims, value.dtype, value.weak_type,
+                      value.is_pinned_host);
   }
   bool operator==(const ShapedArrayCacheKey&) const = default;
 };
@@ -461,11 +464,22 @@ nb::object MakeShapedArrayCached(const ShapedArrayCacheKey& key) {
 
   xla::nb_dtype dtype =
       xla::IfrtDtypeToDtypeWithTokenCanonicalization(key.dtype).value();
-  nb::object aval = shaped_array(
-      xla::SpanToNbTuple(absl::Span<const int64_t>(
-          key.dtype.kind() == ifrt::DType::kToken ? std::vector<int64_t>{0}
-                                                  : key.dims)),
-      dtype, key.weak_type);
+  nb::tuple shape_tuple = xla::SpanToNbTuple(absl::Span<const int64_t>(
+      key.dtype.kind() == ifrt::DType::kToken ? std::vector<int64_t>{0}
+                                              : key.dims));
+  nb::object aval;
+  if (key.is_pinned_host) {
+    static xla::SafeStatic<nb::object> host_memory_space_init;
+    const nb::object& host_memory_space = host_memory_space_init.Get([]() {
+      nb::object jax_src_core = nb::module_::import_("jax._src.core");
+      return std::make_unique<nb::object>(
+          jax_src_core.attr("MemorySpace").attr("Host"));
+    });
+    aval = shaped_array(shape_tuple, dtype, key.weak_type,
+                        nb::arg("memory_space") = host_memory_space);
+  } else {
+    aval = shaped_array(shape_tuple, dtype, key.weak_type);
+  }
 
   ft_lock_guard lock(mu);
   if (!value->has_value()) {
@@ -1580,6 +1594,210 @@ absl::StatusOr<PyArray> PyArray::BatchedDevicePut(
   return PyArray(aval, weak_type, dtype, std::move(shape), std::move(sharding),
                  py_device_list->py_client(),
                  std::move(device_put_result.ifrt_array), committed);
+}
+
+absl::StatusOr<PyArray> PyArray::SingleDevicePut(
+    nb::handle x, const PyDevice* dst_device, nb::object aval,
+    nb::object sharding, bool committed, bool force_copy,
+    xla::PjRtClient::HostBufferSemantics host_buffer_semantics,
+    bool jax_enable_x64, bool explicit_transfer_scope) {
+  if (dst_device == nullptr) {
+    return xla::InvalidArgument("Device cannot be None.");
+  }
+  if (dst_device->client().get() == nullptr) {
+    return xla::InvalidArgument("Cannot copy to unattached devices.");
+  }
+  if (sharding.is_none()) {
+    sharding = MakeSingleDeviceSharding(
+        dst_device->client()->GetPyDevice(dst_device->device()));
+  } else if (sharding.type().is(SingleDeviceSharding::type()) &&
+             nb::inst_ready(sharding)) {
+    const auto* sds = nb::inst_ptr<const SingleDeviceSharding>(sharding);
+    const PyDevice* sds_dev = nullptr;
+    if (!nb::try_cast<const PyDevice*>(sds->device(), sds_dev) ||
+        sds_dev == nullptr || sds_dev->device() != dst_device->device()) {
+      return xla::InvalidArgument(
+          "single_device_put sharding device does not match dst_device.");
+    }
+  } else {
+    ABSL_ASSIGN_OR_RETURN(ifrt::DeviceListRef sharding_devices,
+                          GetIfrtDeviceList(sharding));
+    if (sharding_devices->size() != 1 ||
+        sharding_devices->devices().front() != dst_device->device()) {
+      return xla::InvalidArgument(
+          "single_device_put expects a single-device sharding matching "
+          "dst_device.");
+    }
+  }
+  const ifrt::MemoryKind dst_memory_kind = ifrt::CanonicalizeMemoryKind(
+      GetMemoryKind(sharding), dst_device->device());
+
+  auto validate_aval = [](const nb::object& explicit_aval,
+                          const ifrt::ArrayRef& arr, bool& out_weak_type,
+                          xla::nb_dtype& out_dtype) -> absl::Status {
+    out_weak_type = nb::cast<bool>(explicit_aval.attr("weak_type"));
+    out_dtype = nb::cast<xla::nb_dtype>(explicit_aval.attr("dtype"));
+    if (arr->dtype().kind() != ifrt::DType::kToken) {
+      ABSL_ASSIGN_OR_RETURN(ifrt::DType expected_dtype,
+                            DtypeToIfRtDType(out_dtype));
+      if (expected_dtype != arr->dtype()) {
+        return xla::InvalidArgument(
+            "single_device_put aval dtype (%v) does not match array dtype "
+            "(%v).",
+            expected_dtype, arr->dtype());
+      }
+      auto expected_shape =
+          nb::cast<std::vector<int64_t>>(explicit_aval.attr("shape"));
+      if (absl::MakeConstSpan(expected_shape) != arr->shape().dims()) {
+        return xla::InvalidArgument(
+            "single_device_put aval shape (%s) does not match array shape "
+            "(%s).",
+            absl::StrJoin(expected_shape, ","),
+            absl::StrJoin(arr->shape().dims(), ","));
+      }
+    }
+    return absl::OkStatus();
+  };
+
+  ScopedExplicitDevicePut explicit_scope(explicit_transfer_scope);
+
+  PyObject* const x_type = x.type().ptr();
+  const bool is_py_array = PyArray::IsPyArray(x);
+  const bool is_py_bool = x_type == reinterpret_cast<PyObject*>(&PyBool_Type);
+  bool src_py_array_weak_type = false;
+
+  if (is_py_array) {
+    PyArray py_array = nb::borrow<PyArray>(x);
+    if (py_array.num_shards() != 1) {
+      return xla::InvalidArgument(
+          "single_device_put expects an array with exactly one shard, got %d.",
+          py_array.num_shards());
+    }
+    src_py_array_weak_type = py_array.weak_type();
+    ABSL_ASSIGN_OR_RETURN(xla::ifrt::ArrayRef ifrt_array_ptr,
+                          py_array.GetIfrtArray("single_device_put"));
+    if (!force_copy &&
+        ifrt_array_ptr->sharding().devices()->devices().front() ==
+            dst_device->device() &&
+        ifrt::CanonicalizeMemoryKind(ifrt_array_ptr->sharding().memory_kind(),
+                                     dst_device->device()) == dst_memory_kind) {
+      const bool aval_is_none = aval.is_none();
+      const bool same_aval = aval_is_none || py_array.aval().equal(aval);
+      if (py_array.committed() == committed &&
+          py_array.sharding().equal(sharding) && same_aval) {
+        return py_array;
+      }
+      bool weak_type = py_array.weak_type();
+      xla::nb_dtype out_dtype = py_array.dtype();
+      if (!same_aval) {
+        ABSL_RETURN_IF_ERROR(
+            validate_aval(aval, ifrt_array_ptr, weak_type, out_dtype));
+      }
+      nb::object out_aval = aval_is_none ? py_array.aval() : std::move(aval);
+      absl::Span<const int64_t> shape_span = py_array.shape();
+      return PyArray(
+          std::move(out_aval), weak_type, std::move(out_dtype),
+          std::vector<int64_t>(shape_span.begin(), shape_span.end()),
+          std::move(sharding), dst_device->client(), std::move(ifrt_array_ptr),
+          committed, py_array.result_status());
+    }
+    auto d2d_formatter = [&py_array, &sharding] {
+      return absl::StrCat(
+          "aval=", nb::cast<std::string_view>(nb::repr(py_array.aval())),
+          ", sharding=",
+          nb::cast<std::string_view>(nb::repr(py_array.sharding())),
+          ", dst_sharding=", nb::cast<std::string_view>(nb::repr(sharding)));
+    };
+    ABSL_RETURN_IF_ERROR(ApplyTransferGuardToDeviceToDevice(d2d_formatter));
+  } else {
+    if (x_type == reinterpret_cast<PyObject*>(&PyLong_Type)) {
+      if (jax_enable_x64) {
+        int64_t val;
+        if (!nb::try_cast<int64_t>(x, val)) {
+          throw std::overflow_error(
+              absl::StrCat("Python int ", nb::cast<std::string>(nb::str(x)),
+                           " too large to convert to int64")
+                  .c_str());
+        }
+      } else {
+        int32_t val;
+        if (!nb::try_cast<int32_t>(x, val)) {
+          throw std::overflow_error(
+              absl::StrCat("Python int ", nb::cast<std::string>(nb::str(x)),
+                           " too large to convert to int32")
+                  .c_str());
+        }
+      }
+    }
+    auto h2d_formatter = [&x, &aval, &sharding] {
+      if (!aval.is_none()) {
+        return absl::StrCat(
+            "aval=", nb::cast<std::string_view>(nb::repr(aval)),
+            ", dst_sharding=", nb::cast<std::string_view>(nb::repr(sharding)));
+      }
+      return absl::StrCat(
+          "type=", nb::cast<std::string_view>(nb::repr(x.type())),
+          ", dst_sharding=", nb::cast<std::string_view>(nb::repr(sharding)));
+    };
+    ABSL_RETURN_IF_ERROR(ApplyTransferGuardToHostToDevice(h2d_formatter));
+  }
+
+  GlobalPyRefManager()->MaybeCollectGarbage();
+  PyUserContextScope user_context_scope;
+
+  DevicePutOptions options;
+  options.squash_64bit_types = !is_py_array && !jax_enable_x64;
+  options.allow_zero_copy =
+      (!force_copy && (host_buffer_semantics ==
+                       ifrt::Client::HostBufferSemantics::kImmutableZeroCopy));
+
+  ABSL_ASSIGN_OR_RETURN(
+      DevicePutResult device_put_result,
+      DevicePutWithDevice(x, dst_device->client()->ifrt_client(),
+                          dst_device->device(), dst_memory_kind, options));
+  ifrt::ArrayRef& ifrt_array = device_put_result.ifrt_array;
+
+  if (!aval.is_none()) {
+    bool weak_type = false;
+    xla::nb_dtype dtype;
+    ABSL_RETURN_IF_ERROR(validate_aval(aval, ifrt_array, weak_type, dtype));
+    absl::Span<const int64_t> shape_span = ifrt_array->shape().dims();
+    std::vector<int64_t> shape(shape_span.begin(), shape_span.end());
+    return PyArray(std::move(aval), weak_type, std::move(dtype),
+                   std::move(shape), std::move(sharding), dst_device->client(),
+                   std::move(ifrt_array), committed);
+  }
+
+  bool weak_type;
+  if (is_py_bool) {
+    weak_type = false;
+  } else if (is_py_array) {
+    weak_type = src_py_array_weak_type;
+  } else if (x_type != reinterpret_cast<PyObject*>(&PyArray_Type) &&
+             x_type != reinterpret_cast<PyObject*>(&PyFloat_Type) &&
+             x_type != reinterpret_cast<PyObject*>(&PyLong_Type) &&
+             x_type != reinterpret_cast<PyObject*>(&PyComplex_Type) &&
+             PyObject_HasAttrString(x.ptr(), "weak_type")) {
+    weak_type = nb::cast<bool>(x.attr("weak_type"));
+  } else {
+    weak_type = device_put_result.weak_type;
+  }
+  absl::Span<const int64_t> shape_span = ifrt_array->shape().dims();
+  ShapedArrayCacheKey key;
+  key.dtype = ifrt_array->dtype();
+  key.dims = key.dtype.kind() == ifrt::DType::kToken
+                 ? std::vector<int64_t>{0}
+                 : std::vector<int64_t>(shape_span.begin(), shape_span.end());
+  key.weak_type = weak_type;
+  static const ifrt::MemoryKind kPinnedHostMemoryKind("pinned_host");
+  key.is_pinned_host = (dst_memory_kind == kPinnedHostMemoryKind);
+  nb::object out_aval = MakeShapedArrayCached(key);
+  ABSL_ASSIGN_OR_RETURN(
+      xla::nb_dtype dtype,
+      xla::IfrtDtypeToDtypeWithTokenCanonicalization(key.dtype));
+  return PyArray(std::move(out_aval), weak_type, std::move(dtype),
+                 std::move(key.dims), std::move(sharding), dst_device->client(),
+                 std::move(ifrt_array), committed);
 }
 
 absl::StatusOr<PyArray> PyArray::ReorderShards(

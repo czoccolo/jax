@@ -38,6 +38,7 @@ import traceback
 import types
 from typing import NamedTuple
 import unittest
+from unittest import mock
 import weakref
 
 from absl import logging
@@ -11183,6 +11184,122 @@ class SingleLeafTransferFastpathTest(jtu.JaxTestCase):
     )
     self.assertArraysAllClose(jax.grad(fn)(x_in), jnp.ones_like(x_in))
     self.assertEqual(jax.eval_shape(fn, x_in).shape, ())
+
+  def test_cpp_single_device_put_and_legacy_fallback_parity(self):
+    dev = jax.local_devices()[0]
+    sds = sharding_impls.make_single_device_sharding(dev)
+    aligned = self._make_64b_aligned((32,), np.float32)
+
+    # Direct C++ single_device_put entrypoint checks (including sharding=None)
+    if jax._src.lib.jaxlib_extension_version >= 542:
+      single_dp = jax._src.lib._jax.single_device_put
+      direct_np = single_dp(aligned, dev)
+      self.assertTrue(direct_np._committed)
+      self.assertEqual(direct_np.sharding, sds)
+      self.assertArraysEqual(direct_np, aligned)
+
+      b_arr = single_dp(True, dev, committed=False)
+      self.assertEqual(b_arr.dtype, jnp.bool_)
+      self.assertFalse(b_arr.aval.weak_type)
+      self.assertFalse(b_arr._committed)
+
+      i_arr = single_dp(7, dev, committed=False)
+      self.assertTrue(i_arr.aval.weak_type)
+      f_arr = single_dp(2.5, dev, committed=False)
+      self.assertTrue(f_arr.aval.weak_type)
+      c_arr = single_dp(1.0 + 2.0j, dev, committed=False)
+      self.assertTrue(c_arr.aval.weak_type)
+
+      with self.assertRaises(OverflowError):
+        single_dp(10**30, dev, enable_x64=True)
+      with self.assertRaises(OverflowError):
+        single_dp(2**40, dev, enable_x64=False)
+      with jax.transfer_guard("disallow_explicit"):
+        with self.assertRaises(OverflowError):
+          jax.device_put(10**30)
+
+      cpu_dev = jax.devices("cpu")[0]
+      pinned_sds = make_single_device_sharding(
+          cpu_dev, memory_kind="pinned_host"
+      )
+      pinned_direct = single_dp(
+          np.ones(4, dtype=np.float32), cpu_dev, None, pinned_sds
+      )
+      self.assertEqual(pinned_direct.aval.memory_space, core.MemorySpace.Host)
+      self.assertEqual(pinned_direct.sharding.memory_kind, "pinned_host")
+
+      weak_aval = core.ShapedArray((4,), np.dtype(np.float32), weak_type=True)
+      weak_typed = literals.TypedNdArray(
+          np.ones(4, dtype=np.float32), aval=weak_aval
+      )
+      weak_direct = single_dp(weak_typed, dev)
+      self.assertTrue(weak_direct.aval.weak_type)
+
+      bad_aval = core.ShapedArray((8,), np.dtype(np.float32))
+      with self.assertRaises(Exception):
+        single_dp(np.ones(4, dtype=np.float32), dev, bad_aval, sds)
+
+      if len(jax.local_devices()) >= 2:
+        other_sds = sharding_impls.make_single_device_sharding(
+            jax.local_devices()[1]
+        )
+        with self.assertRaises(Exception):
+          single_dp(aligned, dev, None, other_sds)
+
+      with jax.enable_x64(True):
+        ja_f64 = jax.device_put(
+            literals.TypedNdArray(
+                np.array(3.5, dtype=np.float64),
+                aval=core.ShapedArray(
+                    (), np.dtype(np.float64), weak_type=True
+                ),
+            ),
+            device=dev,
+        )
+      with jax.enable_x64(False):
+        ja_f64_copy = single_dp(
+            ja_f64, dev, None, sds, True, True, enable_x64=False
+        )
+        self.assertEqual(ja_f64_copy.dtype, np.float64)
+        self.assertTrue(ja_f64_copy.aval.weak_type)
+
+    # Verify identical semantics on both C++ (>= 542) and legacy (< 542) paths
+    orig_ver = jax._src.lib.jaxlib_extension_version
+    for simulated_ver in (orig_ver, 541):
+      with mock.patch.object(
+          jax._src.lib, "jaxlib_extension_version", simulated_ver
+      ):
+        b_put = jax.device_put(False)
+        self.assertEqual(b_put.dtype, jnp.bool_)
+        self.assertFalse(b_put.aval.weak_type)
+
+        f_put = jax.device_put(3.25)
+        self.assertTrue(f_put.aval.weak_type)
+
+        np_s = jax.device_put(np.int16(11))
+        self.assertEqual(np_s.dtype, jnp.int16)
+        self.assertFalse(np_s.aval.weak_type)
+
+        if getattr(dtypes, "float8_e5m3fnu", None) is not None:
+          fp8_s = np.dtype(dtypes.float8_e5m3fnu).type(1)
+          self.assertEqual(jax.device_put(fp8_s).dtype, dtypes.float8_e5m3fnu)
+          self.assertEqual(jnp.asarray(fp8_s).dtype, dtypes.float8_e5m3fnu)
+
+        with jax.enable_x64(False):
+          with self.assertRaises(OverflowError):
+            jax.device_put(2**40)
+        with jax.enable_x64(True):
+          self.assertEqual(int(jax.device_put(2**40)), 2**40)
+          with self.assertRaises(OverflowError):
+            jax.device_put(10**30)
+
+        uncomm = jax.device_put(aligned)
+        comm_sds = jax.device_put(uncomm, device=sds)
+        self.assertTrue(comm_sds._committed)
+        self.assertEqual(comm_sds.sharding, sds)
+        forced_uncomm = jax.device_put(uncomm, may_alias=False)
+        self.assertFalse(forced_uncomm._committed)
+        self.assertArraysEqual(forced_uncomm, aligned)
 
 
 if __name__ == '__main__':

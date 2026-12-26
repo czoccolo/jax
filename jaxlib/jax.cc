@@ -1185,6 +1185,26 @@ NB_MODULE(_jax, m) {
       nb::arg("enable_x64").none() = std::nullopt,
       nb::arg("layout").none() = std::nullopt);
   m.def(
+      "single_device_put",
+      [](nb::handle x, const PyDevice* dst_device, nb::object aval,
+         nb::object sharding, bool committed, bool force_copy,
+         xla::PjRtClient::HostBufferSemantics host_buffer_semantics,
+         std::optional<bool> enable_x64,
+         bool explicit_transfer_scope) -> nb::object {
+        return xla::ValueOrThrow(PyArray::SingleDevicePut(
+            x, dst_device, std::move(aval), std::move(sharding), committed,
+            force_copy, host_buffer_semantics,
+            enable_x64.has_value() ? *enable_x64 : GetEnableX64(),
+            explicit_transfer_scope));
+      },
+      nb::arg("x"), nb::arg("device"), nb::arg("aval").none() = nb::none(),
+      nb::arg("sharding").none() = nb::none(), nb::arg("committed") = true,
+      nb::arg("force_copy") = false,
+      nb::arg("host_buffer_semantics") =
+          xla::PjRtClient::HostBufferSemantics::kImmutableZeroCopy,
+      nb::arg("enable_x64").none() = std::nullopt,
+      nb::arg("explicit_transfer_scope") = false);
+  m.def(
       "reorder_shards",
       [](PyArray x, nb::object dst_sharding,
          xla::ifrt::ArrayCopySemantics array_copy_semantics) {

@@ -106,6 +106,20 @@ absl::Status ApplyTransferGuardToDeviceToDevice(
 absl::Status ApplyTransferGuardToDeviceToHost(
     absl::FunctionRef<std::string()> formatter);
 
+// RAII scope that sets thread-local `explicit_device_put = true` when
+// `enabled` is true and restores the previous value on destruction.
+class ScopedExplicitDevicePut {
+ public:
+  explicit ScopedExplicitDevicePut(bool enabled);
+  ~ScopedExplicitDevicePut();
+  ScopedExplicitDevicePut(const ScopedExplicitDevicePut&) = delete;
+  ScopedExplicitDevicePut& operator=(const ScopedExplicitDevicePut&) = delete;
+
+ private:
+  bool enabled_;
+  bool prev_;
+};
+
 // Returns the garbage collection guard level for "jax.Array" objects.
 // Protected by the GIL in GIL mode, and by ft_mutex in free-threaded mode.
 GarbageCollectionGuardLevel GetGarbageCollectArrayGuard();

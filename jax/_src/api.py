@@ -62,6 +62,7 @@ from jax._src import xla_bridge as xb
 from jax._src.core import eval_jaxpr, shaped_abstractify, ShapedArray, typeof
 from jax._src.api_util import (
   flatten_axes, _ensure_index, check_callable, debug_info, argnums_partial2)
+from jax._src import lib
 from jax._src.lib import jax_jit
 from jax._src.lib import _jax
 from jax._src.lib import xla_client as xc
@@ -2706,29 +2707,88 @@ def _try_fast_single_device_put(
     return _FAST_DP_FALLBACK
 
   tp = type(x)
+  has_cpp_single_dp = lib.jaxlib_extension_version >= 542
 
   if tp is array.ArrayImpl:
-    if force_copy:
-      return _FAST_DP_FALLBACK
     x_sharding = x._sharding
     if type(x_sharding) is not sharding_impls.SingleDeviceSharding:
       return _FAST_DP_FALLBACK
-    if device is None:
-      return x if not x.is_deleted() else _FAST_DP_FALLBACK
-    if type(device) is sharding_impls.SingleDeviceSharding:
-      if x._committed and x_sharding == device and not x.is_deleted():
-        return x
-      return _FAST_DP_FALLBACK
-    if isinstance(device, xc.Device):
-      if device.process_index != device.client.process_index():
-        return _FAST_DP_FALLBACK
-      target_sharding, _ = _cached_single_device_sharding(device)
-      if x_sharding == target_sharding and not x.is_deleted():
-        if x._committed:
+    if not force_copy:
+      if device is None:
+        return x if not x.is_deleted() else _FAST_DP_FALLBACK
+      if type(device) is sharding_impls.SingleDeviceSharding:
+        if x._committed and x_sharding == device and not x.is_deleted():
           return x
-        if not dtypes.issubdtype(x.aval.dtype, dtypes.extended):
-          return array.ArrayImpl(
-              x.aval, target_sharding, [x], committed=True, _skip_checks=True
+      elif isinstance(device, xc.Device):
+        if device.process_index != device.client.process_index():
+          return _FAST_DP_FALLBACK
+        target_sharding, _ = _cached_single_device_sharding(device)
+        if x_sharding == target_sharding and not x.is_deleted():
+          if x._committed:
+            return x
+          if not dtypes.issubdtype(x.aval.dtype, dtypes.extended):
+            if has_cpp_single_dp:
+              return _jax.single_device_put(
+                  x,
+                  device,
+                  x.aval,
+                  target_sharding,
+                  True,
+                  False,
+                  explicit_transfer_scope=explicit_scope,
+              )
+            return array.ArrayImpl(
+                x.aval, target_sharding, [x], committed=True, _skip_checks=True
+            )
+    if (
+        has_cpp_single_dp
+        and x_sharding.is_fully_addressable
+        and not dtypes.issubdtype(x.aval.dtype, dtypes.extended)
+        and x.aval.sharding.mesh.empty
+        and x.aval.memory_space is core.MemorySpace.Device
+    ):
+      src_default_sharding, _ = _cached_single_device_sharding(
+          x_sharding._device
+      )
+      if x_sharding._memory_kind != src_default_sharding._memory_kind:
+        return _FAST_DP_FALLBACK
+      if device is None:
+        return _jax.single_device_put(
+            x,
+            x_sharding._device,
+            x.aval,
+            x_sharding,
+            x._committed,
+            force_copy,
+            explicit_transfer_scope=explicit_scope,
+        )
+      if isinstance(device, xc.Device):
+        if device.process_index != device.client.process_index():
+          return _FAST_DP_FALLBACK
+        target_sharding, _ = _cached_single_device_sharding(device)
+        return _jax.single_device_put(
+            x,
+            device,
+            x.aval,
+            target_sharding,
+            True,
+            force_copy,
+            explicit_transfer_scope=explicit_scope,
+        )
+      if (
+          type(device) is sharding_impls.SingleDeviceSharding
+          and device.is_fully_addressable
+      ):
+        dst_default_sharding, _ = _cached_single_device_sharding(device._device)
+        if device._memory_kind == dst_default_sharding._memory_kind:
+          return _jax.single_device_put(
+              x,
+              device._device,
+              x.aval,
+              device,
+              True,
+              force_copy,
+              explicit_transfer_scope=explicit_scope,
           )
     return _FAST_DP_FALLBACK
 
@@ -2765,6 +2825,47 @@ def _try_fast_single_device_put(
     target_sharding = device
   else:
     return _FAST_DP_FALLBACK
+
+  if has_cpp_single_dp:
+    if tp is np.ndarray:
+      if x.dtype not in _FAST_XLA_DTYPES:
+        return _FAST_DP_FALLBACK
+      return _jax.single_device_put(
+          x,
+          target_dev,
+          None,
+          target_sharding,
+          committed,
+          force_copy,
+          explicit_transfer_scope=explicit_scope,
+      )
+    if is_typed_ndarray:
+      aval = x.aval
+      if (
+          aval.dtype not in _FAST_XLA_DTYPES
+          or not aval.sharding.mesh.empty
+          or aval.memory_space is not core.MemorySpace.Device
+      ):
+        return _FAST_DP_FALLBACK
+      return _jax.single_device_put(
+          x.val,
+          target_dev,
+          aval,
+          target_sharding,
+          committed,
+          force_copy,
+          enable_x64=True,
+          explicit_transfer_scope=explicit_scope,
+      )
+    return _jax.single_device_put(
+        x,
+        target_dev,
+        None,
+        target_sharding,
+        committed,
+        force_copy,
+        explicit_transfer_scope=explicit_scope,
+    )
 
   enable_x64 = config.enable_x64.value
   x_payload = x

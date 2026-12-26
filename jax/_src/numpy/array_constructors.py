@@ -24,6 +24,7 @@ from jax._src import core
 from jax._src.array import ArrayImpl
 from jax._src import dtypes
 from jax._src import literals
+from jax._src import mesh as mesh_lib
 from jax._src import tree_util
 from jax._src import xla_bridge
 from jax._src.lax import lax
@@ -193,9 +194,20 @@ def array(object: Any, dtype: DTypeLike | None = None, *, copy: bool = True,
         and isinstance(object.aval, core.ShapedArray)
     ):
       return lax._array_copy(object) if copy else object
-    if isinstance(object, (int, float, complex, np.number)):
-      return lax.stage(object)
-    if isinstance(object, np.ndarray) and not isinstance(object, np.ma.MaskedArray):
+    if isinstance(object, (int, float, complex, np.number)) or (
+        isinstance(object, np.ndarray)
+        and not isinstance(object, np.ma.MaskedArray)
+    ):
+      if (
+          mesh_lib.device_context.value is mesh_lib.empty_concrete_mesh
+          and mesh_lib.abstract_mesh_context_manager.value
+          is mesh_lib.empty_abstract_mesh
+      ):
+        res = api._try_fast_single_device_put(
+            object, None, force_copy=copy, explicit_scope=False
+        )
+        if res is not api._FAST_DP_FALLBACK:
+          return res
       return lax.stage(object)
 
   # check if the given dtype is compatible with JAX
@@ -433,6 +445,25 @@ def asarray(a: Any, dtype: DTypeLike | None = None, order: str | None = None,
     >>> jnp.asarray(pybuffer)
     Array([2, 3, 5, 7], dtype=int32)
   """
+  if (
+      dtype is None
+      and order is None
+      and copy is None
+      and device is None
+      and out_sharding is None
+  ):
+    if type(a) is ArrayImpl:
+      return a
+    if (
+        mesh_lib.device_context.value is mesh_lib.empty_concrete_mesh
+        and mesh_lib.abstract_mesh_context_manager.value
+        is mesh_lib.empty_abstract_mesh
+    ):
+      res = api._try_fast_single_device_put(
+          a, None, force_copy=False, explicit_scope=False
+      )
+      if res is not api._FAST_DP_FALLBACK:
+        return res
   if isinstance(a, core.Ref):
     raise util._ref_arg_error("jnp.asarray", a)
   # For copy=False, the array API specifies that we raise a ValueError if the input supports

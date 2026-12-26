@@ -44,6 +44,7 @@ from jax._src.tree_util import (
     tree_leaves, Partial, PyTreeDef, keystr, generate_key_paths,
     tree_flatten_with_path, equality_errors_pytreedef, register_pytree_node,
     register_dataclass, treedef_is_strict_leaf, flatten_one_level)
+from jax._src import abstract_arrays
 from jax._src import config
 from jax._src import core
 from jax._src import dispatch
@@ -52,6 +53,7 @@ from jax._src import basearray
 from jax._src import distributed
 from jax._src import dtypes
 from jax._src.dtypes import canonicalize_value
+from jax._src import literals
 from jax._src import sharding_impls
 from jax._src import source_info_util
 from jax._src import traceback_util
@@ -2427,6 +2429,19 @@ def device_put(
   This function is always asynchronous, i.e. returns immediately without
   blocking the calling Python thread until any transfers are completed.
   """
+  if (
+      src is None
+      and donate is False
+      and (may_alias is None or isinstance(may_alias, bool))
+  ):
+    res = _try_fast_single_device_put(
+        x,
+        device,
+        force_copy=(may_alias is False),
+        explicit_scope=True,
+    )
+    if res is not _FAST_DP_FALLBACK:
+      return res
   with config.explicit_device_put_scope():
     x_flat, treedef = tree_flatten(x)
     x_avals = [shaped_abstractify(x) for x in x_flat]
@@ -2623,6 +2638,187 @@ def device_put_replicated(x: Any, devices: Sequence[xc.Device]):  # noqa: F811
     return tree_map(_device_put_replicated, x)
 
 
+_FAST_DP_FALLBACK = object()
+
+_UNSUPPORTED_CPP_DP_DTYPES: frozenset[np.dtype] = frozenset(
+    np.dtype(d)
+    for d in (
+        dtypes.float0,
+        getattr(dtypes, "complex32", None),
+        getattr(dtypes, "bcomplex32", None),
+    )
+    if d is not None
+)
+
+_FAST_XLA_DTYPES: frozenset[np.dtype] = frozenset(
+    d
+    for d in dtypes._jax_dtype_set
+    if d not in _UNSUPPORTED_CPP_DP_DTYPES
+    and not dtypes.is_string_or_bytes_dtype(d)
+)
+
+_UNSUPPORTED_CPP_DP_SCALARS: frozenset[type] = frozenset(
+    {np.void}
+    | {
+        np.dtype(d).type
+        for d in (
+            getattr(dtypes, "float8_e5m3fnu", None),
+            getattr(dtypes, "complex32", None),
+            getattr(dtypes, "bcomplex32", None),
+        )
+        if d is not None
+    }
+)
+
+_FAST_NUMPY_SCALAR_TYPES: frozenset[type] = frozenset(
+    t
+    for t in abstract_arrays.numpy_scalar_types
+    if t not in _UNSUPPORTED_CPP_DP_SCALARS
+)
+
+
+@util.cache(max_size=128, trace_context_in_key=False)
+def _cached_single_device_sharding(
+    dev: xc.Device,
+) -> tuple[sharding_impls.SingleDeviceSharding, list[xc.Device]]:
+  return sharding_impls.make_single_device_sharding(dev), [dev]
+
+
+@util.cache(max_size=1024, trace_context_in_key=False)
+def _cached_ndarray_aval(
+    dtype: np.dtype, shape: tuple[int, ...], enable_x64: bool
+) -> ShapedArray | None:
+  del enable_x64  # included in cache key because canonicalize_dtype reads it
+  if dtype not in _FAST_XLA_DTYPES:
+    return None
+  return ShapedArray(shape, dtypes.canonicalize_dtype(dtype), sharding=None)
+
+
+def _try_fast_single_device_put(
+    x: Any,
+    device: Any,
+    *,
+    force_copy: bool,
+    explicit_scope: bool,
+) -> Any:
+  """Fast path for eager single-leaf device_put, jnp.asarray, and jnp.array."""
+  if not core.trace_state_clean():
+    return _FAST_DP_FALLBACK
+
+  tp = type(x)
+
+  if tp is array.ArrayImpl:
+    if force_copy:
+      return _FAST_DP_FALLBACK
+    x_sharding = x._sharding
+    if type(x_sharding) is not sharding_impls.SingleDeviceSharding:
+      return _FAST_DP_FALLBACK
+    if device is None:
+      return x if not x.is_deleted() else _FAST_DP_FALLBACK
+    if type(device) is sharding_impls.SingleDeviceSharding:
+      if x._committed and x_sharding == device and not x.is_deleted():
+        return x
+      return _FAST_DP_FALLBACK
+    if isinstance(device, xc.Device):
+      if device.process_index != device.client.process_index():
+        return _FAST_DP_FALLBACK
+      target_sharding, _ = _cached_single_device_sharding(device)
+      if x_sharding == target_sharding and not x.is_deleted():
+        if x._committed:
+          return x
+        if not dtypes.issubdtype(x.aval.dtype, dtypes.extended):
+          return array.ArrayImpl(
+              x.aval, target_sharding, [x], committed=True, _skip_checks=True
+          )
+    return _FAST_DP_FALLBACK
+
+  if not explicit_scope and dispatch.needs_check_special():
+    return _FAST_DP_FALLBACK
+
+  is_typed_ndarray = tp is literals.TypedNdArray
+  if (
+      tp is not np.ndarray
+      and not is_typed_ndarray
+      and tp not in (float, int, bool, complex)
+      and tp not in _FAST_NUMPY_SCALAR_TYPES
+  ):
+    return _FAST_DP_FALLBACK
+
+  if device is None:
+    committed = False
+    target_dev = pxla.get_default_device()
+    target_sharding, dev_list = _cached_single_device_sharding(target_dev)
+  elif isinstance(device, xc.Device):
+    if device.process_index != device.client.process_index():
+      return _FAST_DP_FALLBACK
+    committed = True
+    target_dev = device
+    target_sharding, dev_list = _cached_single_device_sharding(target_dev)
+  elif type(device) is sharding_impls.SingleDeviceSharding:
+    if not device.is_fully_addressable:
+      return _FAST_DP_FALLBACK
+    target_dev = device._device
+    default_sharding, dev_list = _cached_single_device_sharding(target_dev)
+    if device._memory_kind != default_sharding._memory_kind:
+      return _FAST_DP_FALLBACK
+    committed = True
+    target_sharding = device
+  else:
+    return _FAST_DP_FALLBACK
+
+  enable_x64 = config.enable_x64.value
+  x_payload = x
+  pass_x64 = enable_x64
+  if tp is np.ndarray:
+    aval = _cached_ndarray_aval(x.dtype, x.shape, enable_x64)
+    if aval is None:
+      return _FAST_DP_FALLBACK
+  elif is_typed_ndarray:
+    aval = x.aval
+    if (
+        aval.dtype not in _FAST_XLA_DTYPES
+        or not aval.sharding.mesh.empty
+        or aval.memory_space is not core.MemorySpace.Device
+    ):
+      return _FAST_DP_FALLBACK
+    x_payload = x.val
+    pass_x64 = True
+  elif tp is float:
+    aval = (
+        abstract_arrays._float64_aval
+        if enable_x64
+        else abstract_arrays._float32_aval
+    )
+  elif tp is int:
+    aval = abstract_arrays._int_aval(x)
+  elif tp is bool:
+    aval = abstract_arrays._bool_aval
+  elif tp is complex:
+    aval = (
+        abstract_arrays._complex128_aval
+        if enable_x64
+        else abstract_arrays._complex64_aval
+    )
+  else:
+    aval = abstract_arrays._make_shaped_array_for_numpy_scalar(x)
+
+  if explicit_scope:
+    guard_state = config.guard_lib.thread_local_state()
+    prev_explicit = guard_state.explicit_device_put
+    guard_state.explicit_device_put = True
+    try:
+      return _jax.batched_device_put(
+          aval, target_sharding, [x_payload], dev_list, committed, force_copy,
+          enable_x64=pass_x64,
+      )
+    finally:
+      guard_state.explicit_device_put = prev_explicit
+  return _jax.batched_device_put(
+      aval, target_sharding, [x_payload], dev_list, committed, force_copy,
+      enable_x64=pass_x64,
+  )
+
+
 # TODO(mattjj): consider revising
 def _device_get(x):
   if isinstance(x, core.Tracer):
@@ -2672,6 +2868,18 @@ def device_get(x: Any):
     - device_put_sharded
     - device_put_replicated
   """
+  if (
+      type(x) is array.ArrayImpl
+      and type(x._sharding) is sharding_impls.SingleDeviceSharding
+      and not dtypes.issubdtype(x.dtype, dtypes.extended)
+  ):
+    guard_state = config.guard_lib.thread_local_state()
+    prev_explicit = guard_state.explicit_device_get
+    guard_state.explicit_device_get = True
+    try:
+      return np.asarray(x)
+    finally:
+      guard_state.explicit_device_get = prev_explicit
   with config.explicit_device_get_scope():
     copy_to_host_async(x)
     return tree_map(_device_get, x)

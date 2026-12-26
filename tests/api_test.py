@@ -10978,5 +10978,212 @@ class EvalJaxprPrimitiveTest(jtu.JaxTestCase):
     self.assertAllClose(lin(jnp.float32(1.)), lin_ref(jnp.float32(1.)))
 
 
+class SingleLeafTransferFastpathTest(jtu.JaxTestCase):
+
+  @staticmethod
+  def _make_64b_aligned(shape, dtype):
+    dt = np.dtype(dtype)
+    n = int(np.prod(shape, dtype=np.int64))
+    pad = max(1, 64 // max(1, dt.itemsize)) + 8
+    raw = np.empty(n + pad, dtype=dt)
+    off = ((64 - (raw.__array_interface__["data"][0] % 64)) % 64) // dt.itemsize
+    view = raw[off : off + n].reshape(shape)
+    view[...] = np.arange(n, dtype=dt).reshape(shape)
+    return view
+
+  def test_device_put_single_leaf_variants_and_copy_semantics(self):
+    dev = jax.local_devices()[0]
+    sds = sharding_impls.make_single_device_sharding(dev)
+    aligned = self._make_64b_aligned((64,), np.float32)
+    orig = aligned.copy()
+
+    # Uncommitted default, explicit device, and explicit SingleDeviceSharding
+    ja_uncomm = jax.device_put(aligned)
+    self.assertFalse(ja_uncomm._committed)
+    self.assertArraysEqual(ja_uncomm, orig)
+
+    ja_comm = jax.device_put(aligned, device=dev)
+    self.assertTrue(ja_comm._committed)
+    self.assertEqual(ja_comm.devices(), {dev})
+
+    ja_sds = jax.device_put(aligned, device=sds)
+    self.assertTrue(ja_sds._committed)
+    self.assertEqual(ja_sds.sharding, sds)
+
+    # may_alias=False must force a copy even for 64B-aligned CPU host buffers
+    ja_copy = jax.device_put(aligned, may_alias=False)
+    aligned[0] = -777.0
+    self.assertArraysEqual(ja_copy, orig)
+    aligned[:] = orig
+
+    # ArrayImpl -> ArrayImpl fast paths and may_alias=False copy
+    self.assertIs(jax.device_put(ja_comm), ja_comm)
+    self.assertIs(jax.device_put(ja_comm, device=dev), ja_comm)
+    self.assertIs(jax.device_put(ja_comm, device=sds), ja_comm)
+    promoted = jax.device_put(ja_copy, device=dev)
+    self.assertTrue(promoted._committed)
+    self.assertArraysEqual(promoted, orig)
+
+    fresh = jax.device_put(ja_comm, device=dev, may_alias=False)
+    self.assertIsNot(fresh, ja_comm)
+    if jax.default_backend() == "cpu":
+      self.assertNotEqual(
+          fresh.unsafe_buffer_pointer(), ja_comm.unsafe_buffer_pointer()
+      )
+
+    # Fallbacks: MaskedArray, big-endian, string array, deleted ArrayImpl
+    masked = np.ma.masked_array(
+        [1.0, 2.0], mask=[False, True], dtype=np.float32
+    )
+    with self.assertRaisesRegex(ValueError, "masked arrays are not supported"):
+      jax.device_put(masked)
+    with self.assertRaises(TypeError):
+      jax.device_put(np.array([1.0, 2.0], dtype=">f4"))
+    with self.assertRaises(TypeError):
+      jax.device_put(np.array(["ab", "cd"]))
+    str_arr = np.array(["ab", "cd"], dtype=np.dtypes.StringDType())
+    with self.assertRaises(TypeError):
+      jax.device_put(str_arr)
+    cpu_dev = jax.devices("cpu")[0]
+    self.assertEqual(
+        np.asarray(jax.device_put(str_arr, device=cpu_dev)).tolist(),
+        ["ab", "cd"],
+    )
+
+    del_arr = jax.device_put(np.ones(4, dtype=np.float32), device=dev)
+    del_arr.delete()
+    self.assertIs(jax.device_put(del_arr), del_arr)
+    with self.assertRaises(RuntimeError):
+      jax.device_put(del_arr, device=dev)
+
+  def test_asarray_and_array_copy_weak_type_and_context_semantics(self):
+    aligned = self._make_64b_aligned((64,), np.float32)
+    orig = aligned.copy()
+
+    # jnp.array defaults to copy=True and must never alias mutable NumPy memory
+    arr_copied = jnp.array(aligned)
+    arr_as_copied = jnp.asarray(aligned, copy=True)
+    if jax.default_backend() == "cpu":
+      arr_zero = jnp.asarray(aligned)
+      self.assertEqual(
+          arr_zero.unsafe_buffer_pointer(),
+          aligned.__array_interface__["data"][0],
+      )
+    aligned[0] = -999.0
+    self.assertArraysEqual(arr_copied, orig)
+    self.assertArraysEqual(arr_as_copied, orig)
+    aligned[:] = orig
+
+    # Python scalar weak_type=True vs NumPy scalar weak_type=False
+    s_py = jnp.asarray(1.5)
+    s_np = jnp.asarray(np.float32(1.5))
+    self.assertTrue(s_py.aval.weak_type)
+    self.assertFalse(s_np.aval.weak_type)
+    self.assertIs(jnp.asarray(s_np), s_np)
+    with self.assertRaises(OverflowError):
+      jnp.asarray(10**30)
+
+    # Explicit mesh context must produce NamedSharding, not SingleDeviceSharding
+    mesh = jax.make_mesh(
+        (1,), ("x",), axis_types=(jax.sharding.AxisType.Explicit,)
+    )
+    with jax.set_mesh(mesh):
+      m_as = jnp.asarray(orig)
+      m_ar = jnp.array(orig)
+    self.assertIsInstance(m_as.sharding, jax.sharding.NamedSharding)
+    self.assertIsInstance(m_ar.sharding, jax.sharding.NamedSharding)
+
+    # Transfer guard: disallow blocks implicit asarray/array, allows device_put
+    with jax.transfer_guard("disallow"):
+      _ = jax.device_put(orig)
+      with self.assertRaises(Exception):
+        jnp.asarray(orig)
+      with self.assertRaises(Exception):
+        jnp.array(orig)
+    with jax.transfer_guard("disallow_explicit"):
+      with self.assertRaises(Exception):
+        jax.device_put(orig)
+
+    # device_get fastpath on standard ArrayImpl, extended PRNG key, and scalars
+    ja = jax.device_put(orig)
+    got = jax.device_get(ja)
+    self.assertIsInstance(got, np.ndarray)
+    self.assertArraysEqual(got, orig)
+    key = jax.random.key(0)
+    self.assertArraysEqual(jax.random.key_data(jax.device_get(key)),
+                           jax.random.key_data(key))
+    self.assertEqual(jax.device_get(7), 7)
+
+  def test_scalar_dtype_debug_nans_and_tracing_edge_cases(self):
+    # Non-numeric NumPy scalars (including string matching a dtype name)
+    for bad in (np.str_("float32"), np.str_("hello"), np.bytes_(b"ab")):
+      with self.assertRaises(TypeError):
+        jax.device_put(bad)
+      with self.assertRaises((TypeError, ValueError)):
+        jnp.asarray(bad)
+
+    # Extended numeric scalars (bfloat16, float8_e5m3fnu), float0, TypedNdArray
+    bf16_val = dtypes.bfloat16(1.5)
+    bf16_arr = jax.device_put(bf16_val)
+    self.assertEqual(bf16_arr.dtype, jnp.bfloat16)
+    self.assertFalse(bf16_arr.aval.weak_type)
+    self.assertArraysEqual(jnp.asarray(bf16_val), bf16_arr)
+    if getattr(dtypes, "float8_e5m3fnu", None) is not None:
+      fp8_val = np.dtype(dtypes.float8_e5m3fnu).type(1)
+      fp8_arr = jax.device_put(fp8_val)
+      self.assertEqual(fp8_arr.dtype, dtypes.float8_e5m3fnu)
+      self.assertArraysEqual(jnp.asarray(fp8_val), fp8_arr)
+
+    f0_np = np.zeros((3,), dtype=float0)
+    self.assertEqual(jax.device_put(f0_np).dtype, float0)
+    self.assertEqual(jnp.asarray(f0_np).dtype, float0)
+    with self.assertRaises(TypeError):
+      jnp.asarray(np.array([1.0, 2.0], dtype=">f4"))
+
+    with jax.enable_x64(False):
+      t_f64 = literals.TypedNdArray(np.ones(4, dtype=np.float64))
+      t_put = jax.device_put(t_f64)
+      self.assertEqual(t_put.dtype, np.float64)
+    with self.assertRaises((TypeError, RuntimeError)):
+      jax.device_put(literals.TypedNdArray(np.array([1.0], dtype=">f4")))
+
+    # debug_nans / debug_infs raise on jnp.asarray/jnp.array, not device_put
+    nan_np = np.array([np.nan], dtype=np.float32)
+    inf_np = np.array([np.inf], dtype=np.float32)
+    with jax.debug_nans(True):
+      _ = jax.device_put(nan_np)
+      with self.assertRaises(FloatingPointError):
+        jnp.asarray(nan_np)
+      with self.assertRaises(FloatingPointError):
+        jnp.array(nan_np)
+      with self.assertRaises(FloatingPointError):
+        jnp.asarray(float("nan"))
+    with jax.debug_infs(True):
+      _ = jax.device_put(inf_np)
+      with self.assertRaises(FloatingPointError):
+        jnp.asarray(inf_np)
+
+    # pinned_host SingleDeviceSharding preserves memory_kind
+    cpu_dev = jax.devices("cpu")[0]
+    pinned_sds = make_single_device_sharding(cpu_dev, memory_kind="pinned_host")
+    pinned_arr = jax.device_put(np.ones(4, dtype=np.float32), device=pinned_sds)
+    self.assertEqual(pinned_arr.sharding.memory_kind, "pinned_host")
+    self.assertIs(jax.device_put(pinned_arr, device=pinned_sds), pinned_arr)
+
+    # Traced execution (jit, vmap, grad, eval_shape)
+    def fn(x):
+      y = jnp.asarray(x) + jnp.array(np.float32(2.0))
+      return jnp.sum(jax.device_put(y))
+
+    x_in = jnp.arange(4, dtype=np.float32)
+    self.assertArraysAllClose(jax.jit(fn)(x_in), fn(x_in))
+    self.assertArraysAllClose(
+        jax.vmap(fn)(jnp.ones((3, 4), dtype=np.float32)),
+        jnp.full((3,), 12.0, dtype=np.float32),
+    )
+    self.assertArraysAllClose(jax.grad(fn)(x_in), jnp.ones_like(x_in))
+    self.assertEqual(jax.eval_shape(fn, x_in).shape, ())
+
+
 if __name__ == '__main__':
   absltest.main(testLoader=jtu.JaxTestLoader())

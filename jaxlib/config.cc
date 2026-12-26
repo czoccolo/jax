@@ -17,7 +17,10 @@ limitations under the License.
 
 #include <Python.h>
 
+#include <array>
+#include <atomic>
 #include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <utility>
@@ -68,7 +71,31 @@ class ThreadLocalConfigState {
     return key >= entries_.size() ? nb::object() : entries_[key];
   }
 
+  nb::handle GetHandle(int key) const {
+    DCHECK_GE(key, 0);
+    return key >= entries_.size() ? nb::handle() : nb::handle(entries_[key]);
+  }
+
   void Set(int key, nb::object value);
+
+  uint64_t local_version() const { return local_version_; }
+
+  std::shared_ptr<const std::vector<nb::object>> TryLockCachedJitConfigs(
+      uint64_t global_version) const {
+    if (cached_global_version_ == global_version &&
+        cached_local_version_ == local_version_) {
+      return cached_jit_configs_.lock();
+    }
+    return nullptr;
+  }
+
+  void UpdateCachedJitConfigs(
+      uint64_t global_version,
+      const std::shared_ptr<const std::vector<nb::object>>& configs) {
+    cached_global_version_ = global_version;
+    cached_local_version_ = local_version_;
+    cached_jit_configs_ = configs;
+  }
 
  private:
   friend class GlobalConfigState;
@@ -81,6 +108,12 @@ class ThreadLocalConfigState {
   // No locking is needed because a GC thread cannot run concurrently with other
   // Python threads; even under free-threading Python uses a stop-the-world GC.
   std::vector<nb::object> entries_;
+  uint64_t local_version_ = 1;
+  uint64_t cached_global_version_ = 0;
+  uint64_t cached_local_version_ = 0;
+  // Weak reference so ThreadLocalConfigState holds zero extra PyObject*
+  // strong references for Python cyclic GC or GIL-free thread destruction.
+  std::weak_ptr<const std::vector<nb::object>> cached_jit_configs_;
 };
 
 // This class represents all of the global configuration state.
@@ -93,6 +126,25 @@ class GlobalConfigState {
 
   nb::object Get(int key) const;
   void Set(int key, nb::object value);
+
+  std::shared_ptr<const std::vector<nb::object>> BuildJitConfigsSnapshot(
+      ThreadLocalConfigState& thread_local_state) const;
+
+  uint64_t jit_config_version() const {
+    return jit_config_version_.load(std::memory_order_acquire);
+  }
+
+  bool IsInJitKey(int key) const {
+    if (key < 0) {
+      return false;
+    }
+    size_t word = static_cast<size_t>(key) >> 6;
+    if (word >= jit_key_mask_.size()) {
+      return true;
+    }
+    uint64_t mask = jit_key_mask_[word].load(std::memory_order_relaxed);
+    return (mask & (uint64_t{1} << (key & 63))) != 0;
+  }
 
   // Adds or removes a thread-local state from the set of thread-local states.
   void AddThreadLocalState(ThreadLocalConfigState* state) {
@@ -142,6 +194,9 @@ class GlobalConfigState {
   std::vector<std::string> names_;
   mutable ft_mutex entries_mu_;
   std::vector<nb::object> entries_ ABSL_GUARDED_BY(entries_mu_);
+  std::vector<bool> is_in_jit_key_ ABSL_GUARDED_BY(entries_mu_);
+  std::array<std::atomic<uint64_t>, 8> jit_key_mask_{};
+  std::atomic<uint64_t> jit_config_version_{1};
   std::vector<int> include_in_jit_key_;
   std::vector<int> include_in_trace_context_;
   std::vector<int> include_in_jaxpr_eqn_ctx_;
@@ -167,6 +222,9 @@ void ThreadLocalConfigState::Set(int key, nb::object value) {
     entries_.resize(key + 1);
   }
   std::swap(entries_[key], value);
+  if (GlobalConfigState::Instance().IsInJitKey(key)) {
+    ++local_version_;
+  }
 }
 
 nb::object GlobalConfigState::Get(int key) const {
@@ -184,7 +242,31 @@ void GlobalConfigState::Set(int key, nb::object value) {
     DCHECK_LT(key, entries_.size());
     old_value = std::move(entries_[key]);
     entries_[key] = std::move(value);
+    if (is_in_jit_key_[key]) {
+      jit_config_version_.fetch_add(1, std::memory_order_release);
+    }
   }
+}
+
+std::shared_ptr<const std::vector<nb::object>>
+GlobalConfigState::BuildJitConfigsSnapshot(
+    ThreadLocalConfigState& thread_local_state) const {
+  ft_lock_guard lock(entries_mu_);
+  uint64_t locked_gver = jit_config_version_.load(std::memory_order_relaxed);
+  auto result = std::make_shared<std::vector<nb::object>>();
+  result->reserve(include_in_jit_key_.size());
+  for (int i : include_in_jit_key_) {
+    nb::handle local = thread_local_state.GetHandle(i);
+    if (local.is_valid()) {
+      result->push_back(nb::borrow<nb::object>(local));
+    } else {
+      result->push_back(entries_[i]);
+    }
+  }
+  std::shared_ptr<const std::vector<nb::object>> const_result =
+      std::move(result);
+  thread_local_state.UpdateCachedJitConfigs(locked_gver, const_result);
+  return const_result;
 }
 
 int GlobalConfigState::tp_traverse(int key, PyObject* self, visitproc visit,
@@ -211,10 +293,15 @@ int GlobalConfigState::tp_traverse(int key, PyObject* self, visitproc visit,
 
 int GlobalConfigState::tp_clear(int key, PyObject* self) {
   nb::object old_value;
+  bool in_jit_key = false;
   {
     ft_lock_guard lock(entries_mu_);
     if (key < entries_.size()) {
       old_value = std::move(entries_[key]);
+      in_jit_key = is_in_jit_key_[key];
+      if (in_jit_key) {
+        jit_config_version_.fetch_add(1, std::memory_order_release);
+      }
     }
   }
   // We destroy the python objects outside of the lock out of an abundance of
@@ -227,6 +314,9 @@ int GlobalConfigState::tp_clear(int key, PyObject* self) {
       nb::object tmp;
       std::swap(state->entries_[key], tmp);
       to_destroy.push_back(std::move(tmp));
+      if (in_jit_key) {
+        ++state->local_version_;
+      }
     }
   }
   return 0;
@@ -239,8 +329,15 @@ Config::Config(std::string name, nb::object value, bool include_in_jit_key,
   key_ = instance.entries_.size();
   instance.names_.push_back(std::move(name));
   instance.entries_.push_back(std::move(value));
+  instance.is_in_jit_key_.push_back(include_in_jit_key);
   if (include_in_jit_key) {
+    size_t word = static_cast<size_t>(key_) >> 6;
+    if (word < instance.jit_key_mask_.size()) {
+      instance.jit_key_mask_[word].fetch_or(uint64_t{1} << (key_ & 63),
+                                            std::memory_order_relaxed);
+    }
     instance.include_in_jit_key_.push_back(key_);
+    instance.jit_config_version_.fetch_add(1, std::memory_order_release);
   }
   if (include_in_trace_context) {
     instance.include_in_trace_context_.push_back(key_);
@@ -330,20 +427,19 @@ PyType_Slot Config::slots_[] = {
   return GlobalConfigState::Instance().unset();
 }
 
-std::vector<nanobind::object> JitConfigs() {
+std::shared_ptr<const std::vector<nanobind::object>> JitConfigsSnapshot() {
   auto& instance = GlobalConfigState::Instance();
   auto& thread_local_instance = ThreadLocalConfigState::Instance();
-  std::vector<nanobind::object> result;
-  result.reserve(instance.include_in_jit_key().size());
-  for (int i : instance.include_in_jit_key()) {
-    nb::object local = thread_local_instance.Get(i);
-    if (local.is_valid()) {
-      result.push_back(std::move(local));
-    } else {
-      result.push_back(instance.Get(i));
-    }
+  if (auto cached = thread_local_instance.TryLockCachedJitConfigs(
+          instance.jit_config_version())) {
+    return cached;
   }
-  return result;
+  return instance.BuildJitConfigsSnapshot(thread_local_instance);
+}
+
+std::vector<nanobind::object> JitConfigs() {
+  auto snapshot = JitConfigsSnapshot();
+  return *snapshot;
 }
 
 std::vector<std::string> JitConfigNames() {

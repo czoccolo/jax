@@ -165,11 +165,13 @@ std::string CallSignature::DebugString() const {
   };
   std::vector<std::string> config_names = JitConfigNames();
   std::vector<std::string> config_strs;
-  config_strs.reserve(configs.size());
-  for (int i = 0; i < configs.size(); ++i) {
-    config_strs.push_back(absl::StrFormat(
-        "%s: %s", i < config_names.size() ? config_names[i] : "unknown",
-        nb::cast<std::string_view>(nb::str(configs[i]))));
+  if (configs != nullptr) {
+    config_strs.reserve(configs->size());
+    for (int i = 0; i < configs->size(); ++i) {
+      config_strs.push_back(absl::StrFormat(
+          "%s: %s", i < config_names.size() ? config_names[i] : "unknown",
+          nb::cast<std::string_view>(nb::str((*configs)[i]))));
+    }
   }
   return absl::StrFormat(
       "arg signature: %s\n"
@@ -275,19 +277,27 @@ bool CallSignature::operator==(const CallSignature& other) const {
   if (committed_args != other.committed_args) {
     return false;
   }
-  return
-      // `==` on py:objects is the Python `is`. We need equal.
-      absl::c_equal(dynamic_arg_shardings, other.dynamic_arg_shardings,
-                    EqualShardingsForJit) &&
-      absl::c_equal(dynamic_arg_layouts, other.dynamic_arg_layouts,
-                    [](const std::shared_ptr<const xla::PjRtLayout>& a,
-                       const std::shared_ptr<const xla::PjRtLayout>& b) {
-                      return (a && b) ? *a == *b : a == b;
-                    }) &&
-      configs.size() == other.configs.size() &&
-      absl::c_equal(
-          configs, other.configs,
-          [](const nb::object& a, const nb::object& b) { return a.equal(b); });
+  if (!absl::c_equal(dynamic_arg_shardings, other.dynamic_arg_shardings,
+                     EqualShardingsForJit) ||
+      !absl::c_equal(dynamic_arg_layouts, other.dynamic_arg_layouts,
+                     [](const std::shared_ptr<const xla::PjRtLayout>& a,
+                        const std::shared_ptr<const xla::PjRtLayout>& b) {
+                       return (a && b) ? *a == *b : a == b;
+                     })) {
+    return false;
+  }
+  if (configs == other.configs) {
+    return true;
+  }
+  if (configs == nullptr || other.configs == nullptr ||
+      configs->size() != other.configs->size()) {
+    return false;
+  }
+  return absl::c_equal(
+      *configs, *other.configs,
+      [](const nb::object& a, const nb::object& b) {
+        return a.ptr() == b.ptr() || a.equal(b);
+      });
 }
 
 // Filter out static arguments, flatten and concatenate other arguments (i.e.

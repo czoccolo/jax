@@ -144,10 +144,11 @@ struct CallSignature {
   absl::InlinedVector<PyArgSignature, 2> dynamic_arg_signatures;
 
   // The sharding of the jax.Array arguments.
-  std::vector<nanobind::object> dynamic_arg_shardings;
+  absl::InlinedVector<nanobind::object, 2> dynamic_arg_shardings;
 
   // The layout of the jax.Array arguments.
-  std::vector<std::shared_ptr<const xla::PjRtLayout>> dynamic_arg_layouts;
+  absl::InlinedVector<std::shared_ptr<const xla::PjRtLayout>, 2>
+      dynamic_arg_layouts;
 
   absl::InlinedVector<bool, 2> committed_args;
 
@@ -156,7 +157,7 @@ struct CallSignature {
   // This is not the case for PMAP, and is set to `nullptr`.
   xla::PjRtDevice* device = nullptr;
 
-  std::vector<nanobind::object> configs;
+  std::shared_ptr<const std::vector<nanobind::object>> configs;
 
   // Cached hash of the signature. Must be filled in using `absl::HashOf` as
   // part of CallSignature construction. The hash computation happens in a C++

@@ -93,6 +93,17 @@ class CpuInlinePlan {
       const std::vector<bool>& out_committed, const PyTreeDef& out_pytree_def,
       bool single_leaf_output) const;
 
+  // Attempts synchronous inline execution directly into 64B-aligned host NumPy
+  // array(s), bypassing PjRtBuffer / ifrt::Array / PyArray allocation.
+  absl::StatusOr<std::optional<nanobind::object>> TryExecuteNumpy(
+      const std::optional<xla::ifrt::DeviceListRef>& executable_devices,
+      absl::Span<const nanobind::object> const_args,
+      absl::Span<const nanobind::object> flat_dynamic_args,
+      const std::vector<bool>& kept_var_bitvec, bool all_args_kept,
+      bool enable_x64, absl::Span<const xla::nb_dtype> out_dtypes,
+      absl::Span<const std::vector<int64_t>> out_shapes,
+      const PyTreeDef& out_pytree_def, bool single_leaf_output) const;
+
  private:
   CpuInlinePlan() = default;
 

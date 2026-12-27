@@ -57,6 +57,7 @@ from jax._src.interpreters import batching
 from jax._src.interpreters import mlir
 from jax._src.interpreters import pxla
 from jax._src.interpreters import remat
+from jax._src import lib as _lib
 from jax._src.lib.mlir import ir
 from jax._src.lib.mlir.dialects import func as func_dialect
 from jax._src.lib import _jax
@@ -318,7 +319,14 @@ def _cpp_pjit(fun: Callable, jit_info: PjitInfo):
   cpp_jitted_f_class.lower = jit_lower
   cpp_jitted_f_class.trace = jit_trace
   cpp_jitted_f_class.eval_shape = jit_eval_shape
+  if _lib.jaxlib_extension_version < 543:
+    cpp_jitted_f_class.call_numpy = jit_call_numpy
   return cpp_pjitted_f
+
+
+@api_boundary
+def jit_call_numpy(jit_func, *args, **kwargs):
+  return api.device_get(jit_func(*args, **kwargs))
 
 
 @api_boundary
@@ -692,6 +700,10 @@ def _infer_input_type(fun: Callable, dbg_fn: Callable[[], core.DebugInfo],
 
 
 class JitWrapped[**P, R](stages.Wrapped[P, R]):
+
+  def call_numpy(self, *args: P.args, **kwargs: P.kwargs) -> Any:
+    """Executes the wrapped function and returns host NumPy array(s)."""
+    raise NotImplementedError
 
   def eval_shape(self, *args, **kwargs):
     """See ``jax.eval_shape``."""

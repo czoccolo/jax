@@ -1215,6 +1215,9 @@ class PjitFunction:
   def __call__(self, /, *args, **kwargs):
     """Call self as a function."""
 
+  def call_numpy(self, /, *args, **kwargs) -> Any:
+    """Executes the compiled function and returns host NumPy array(s)."""
+
   def __get__(self, instance, owner=..., /):
     """Return an attribute of instance, which is of type owner."""
 

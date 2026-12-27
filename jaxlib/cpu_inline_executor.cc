@@ -1546,4 +1546,130 @@ absl::StatusOr<std::optional<nb::object>> CpuInlinePlan::TryExecute(
       out_pytree_def.Unflatten(py_outputs).release().ptr());
 }
 
+namespace {
+
+void FreeAligned64Capsule(PyObject* cap) noexcept {
+#if PY_VERSION_HEX >= 0x030C0000
+  PyObject* exc = PyErr_GetRaisedException();
+  void* ptr = PyCapsule_GetPointer(cap, nullptr);
+  if (ptr != nullptr) {
+    FreeAligned64(ptr);
+  }
+  PyErr_SetRaisedException(exc);
+#else
+  PyObject *err_type = nullptr, *err_value = nullptr, *err_tb = nullptr;
+  PyErr_Fetch(&err_type, &err_value, &err_tb);
+  void* ptr = PyCapsule_GetPointer(cap, nullptr);
+  if (ptr != nullptr) {
+    FreeAligned64(ptr);
+  }
+  PyErr_Restore(err_type, err_value, err_tb);
+#endif
+}
+
+}  // namespace
+
+absl::StatusOr<std::optional<nb::object>> CpuInlinePlan::TryExecuteNumpy(
+    const std::optional<xla::ifrt::DeviceListRef>& executable_devices,
+    absl::Span<const nb::object> const_args,
+    absl::Span<const nb::object> flat_dynamic_args,
+    const std::vector<bool>& kept_var_bitvec, bool all_args_kept,
+    bool enable_x64, absl::Span<const xla::nb_dtype> out_dtypes,
+    absl::Span<const std::vector<int64_t>> out_shapes,
+    const PyTreeDef& out_pytree_def, bool single_leaf_output) const {
+  if (ABSL_PREDICT_FALSE(common_loaded_exec_->IsDeleted())) {
+    return std::nullopt;
+  }
+
+  AlignedArena arena;
+  absl::InlinedVector<const void*, 8> param_ptrs;
+  absl::InlinedVector<xla::CommonPjRtBuffer::ScopedHold, 4> input_holds;
+  int host_device_puts = 0;
+  ABSL_ASSIGN_OR_RETURN(
+      bool inputs_ok,
+      PrepareInputs(const_args, flat_dynamic_args, kept_var_bitvec,
+                    all_args_kept, enable_x64, arena, param_ptrs, input_holds,
+                    host_device_puts));
+  if (!inputs_ok) {
+    return std::nullopt;
+  }
+
+  if (executable_devices.has_value()) {
+    ABSL_RETURN_IF_ERROR(CheckThreadGuard(*executable_devices));
+  }
+
+  void* scratch_base = nullptr;
+  if (total_scratch_bytes_ > 0) {
+    scratch_base = arena.Allocate(total_scratch_bytes_,
+                                  2 * kMaxInlineScratchAndOutputBytes);
+    if (scratch_base == nullptr) {
+      return absl::ResourceExhaustedError(
+          "Failed to allocate scratch memory for inline CPU execution.");
+    }
+  }
+
+  const size_t num_outputs = outputs_.size();
+  using AlignedOwner = std::unique_ptr<void, void (*)(void*)>;
+  absl::InlinedVector<AlignedOwner, 4> owned_outputs;
+  absl::InlinedVector<void*, 4> output_ptrs;
+  owned_outputs.reserve(num_outputs);
+  output_ptrs.reserve(num_outputs);
+
+  for (size_t i = 0; i < num_outputs; ++i) {
+    const size_t alloc_bytes =
+        std::max<size_t>(kCpuAlign, RoundUp64(outputs_[i].byte_size));
+    void* buf =
+        ::operator new(alloc_bytes, std::align_val_t{kCpuAlign}, std::nothrow);
+    if (buf == nullptr) {
+      return absl::ResourceExhaustedError(
+          "Failed to allocate aligned NumPy output buffer.");
+    }
+    owned_outputs.emplace_back(buf, &FreeAligned64);
+    output_ptrs.push_back(buf);
+  }
+
+  if (host_device_puts > 0) {
+    IncrementDevicePutWithDeviceCount(host_device_puts);
+  }
+
+  ABSL_RETURN_IF_ERROR(
+      ExecuteIntoRawBuffers(param_ptrs, output_ptrs, scratch_base));
+
+  input_holds.clear();
+
+  // Note: XLA:CPU buffers live in host memory (matching PyArray's zero-copy
+  // host buffer path in py_array.cc), so materializing a CPU result as an
+  // np.ndarray incurs no device-to-host transfer under transfer_guard.
+  auto make_numpy_array = [&](size_t i) -> nb::object {
+    void* raw_ptr = owned_outputs[i].get();
+    PyObject* cap = PyCapsule_New(raw_ptr, nullptr, &FreeAligned64Capsule);
+    if (cap == nullptr) {
+      throw nb::python_error();
+    }
+    owned_outputs[i].release();
+    nb::object cap_obj = nb::steal<nb::object>(cap);
+    const int64_t dummy_dim = 0;
+    absl::Span<const int64_t> shape_span =
+        out_shapes[i].empty() ? absl::Span<const int64_t>(&dummy_dim, 0)
+                              : absl::MakeConstSpan(out_shapes[i]);
+    xla::nb_numpy_ndarray arr(out_dtypes[i], shape_span, std::nullopt, raw_ptr,
+                              cap_obj);
+    PyArray_CLEARFLAGS(reinterpret_cast<PyArrayObject*>(arr.ptr()),
+                       NPY_ARRAY_WRITEABLE);
+    return std::move(arr);
+  };
+
+  if (single_leaf_output && num_outputs == 1) {
+    return make_numpy_array(0);
+  }
+
+  absl::InlinedVector<nb::object, 4> py_outputs;
+  py_outputs.reserve(num_outputs);
+  for (size_t i = 0; i < num_outputs; ++i) {
+    py_outputs.push_back(make_numpy_array(i));
+  }
+  return nb::steal<nb::object>(
+      out_pytree_def.Unflatten(py_outputs).release().ptr());
+}
+
 }  // namespace jax

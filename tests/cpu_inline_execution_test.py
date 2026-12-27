@@ -14,12 +14,15 @@
 
 from concurrent.futures import ThreadPoolExecutor
 import tempfile
+from unittest import mock
 
 from absl.testing import absltest
 from absl.testing import parameterized
 import jax
 from jax import lax
 from jax._src import config
+from jax._src import pjit
+from jax._src import stages
 from jax._src import test_util as jtu
 import jax.numpy as jnp
 import ml_dtypes
@@ -475,6 +478,234 @@ class CpuInlineExecutionTest(jtu.JaxTestCase):
     self.assertEqual(out_p0.sharding.memory_kind, "pinned_host")
     self.assertEqual(out_p1.sharding.memory_kind, "pinned_host")
     self.assertAllClose(out_p1, inp + 2.0)
+
+  def test_call_numpy_single_leaf_pytrees_kwargs_and_flags(self):
+    f = jax.jit(lambda x, scale=2.0: x * scale + 1.0)
+    x_al = _aligned_array((64,), dtype=np.float32, seed=50)
+    x_un = _aligned_array((65,), dtype=np.float32, seed=51)[1:]
+    x_st = np.arange(128, dtype=np.float32)[::-2]
+    x_ja = jax.device_put(x_al)
+
+    # Call 1 (cache miss) and Call 2 (inline direct-NumPy steady state).
+    out0 = f.call_numpy(x_al)
+    out1 = f.call_numpy(x_al)
+    out_kw = f.call_numpy(x_al, scale=3.5)
+    for out, ref in (
+        (out0, x_al * 2.0 + 1.0),
+        (out1, x_al * 2.0 + 1.0),
+        (out_kw, x_al * 3.5 + 1.0),
+    ):
+      self.assertIs(type(out), np.ndarray)
+      self.assertTrue(out.flags.c_contiguous)
+      self.assertTrue(out.flags.aligned)
+      self.assertFalse(out.flags.writeable)
+      self.assertAllClose(out, ref)
+    self.assertEqual(out1.ctypes.data % 64, 0)
+
+    # Unaligned, negative-strided, jax.Array, scalar, and bf16 inputs.
+    self.assertAllClose(f.call_numpy(x_un), x_un * 2.0 + 1.0)
+    self.assertAllClose(f.call_numpy(x_st), x_st * 2.0 + 1.0)
+    self.assertAllClose(f.call_numpy(x_ja), x_al * 2.0 + 1.0)
+
+    s0 = f.call_numpy(4.0)
+    s1 = f.call_numpy(4.0)
+    self.assertIs(type(s0), np.ndarray)
+    self.assertIs(type(s1), np.ndarray)
+    self.assertEqual(s1.shape, ())
+    self.assertFalse(s1.flags.writeable)
+    self.assertAllClose(s1, np.array(9.0, dtype=s1.dtype))
+
+    bf_x = _aligned_array((16,), dtype=np.float32, seed=52).astype(
+        ml_dtypes.bfloat16
+    )
+    f_bf = jax.jit(lambda a, b: a + b)
+    _ = f_bf.call_numpy(bf_x, ml_dtypes.bfloat16(1.5))
+    out_bf = f_bf.call_numpy(bf_x, ml_dtypes.bfloat16(1.5))
+    self.assertIs(type(out_bf), np.ndarray)
+    self.assertEqual(out_bf.dtype, ml_dtypes.bfloat16)
+    self.assertAllClose(
+        out_bf.astype(np.float32),
+        (bf_x + ml_dtypes.bfloat16(1.5)).astype(np.float32),
+    )
+
+    # Passthrough identity must copy into a fresh read-only buffer.
+    f_id = jax.jit(lambda v: v)
+    _ = f_id.call_numpy(x_al)
+    id_out = f_id.call_numpy(x_al)
+    self.assertIs(type(id_out), np.ndarray)
+    self.assertFalse(id_out.flags.writeable)
+    x_mut = x_al.copy()
+    id_mut = f_id.call_numpy(x_mut)
+    x_mut[0] = -999.0
+    self.assertNotEqual(float(id_mut[0]), -999.0)
+
+    # Multi-output PyTree, 0-size array, None output, and static_argnames.
+    @jax.jit
+    def tree_fn(v):
+      return {"sum": jnp.sum(v), "pair": (v + 1.0, v * 2.0)}
+
+    _ = tree_fn.call_numpy(x_al)
+    tree_out = tree_fn.call_numpy(x_al)
+    self.assertIs(type(tree_out["sum"]), np.ndarray)
+    self.assertEqual(tree_out["sum"].shape, ())
+    self.assertIs(type(tree_out["pair"][0]), np.ndarray)
+    self.assertIs(type(tree_out["pair"][1]), np.ndarray)
+    self.assertAllClose(tree_out["sum"], np.sum(x_al), atol=1e-4, rtol=1e-4)
+    self.assertAllClose(tree_out["pair"][0], x_al + 1.0)
+    self.assertAllClose(tree_out["pair"][1], x_al * 2.0)
+
+    empty = np.zeros((0, 4), dtype=np.float32)
+    f_empty = jax.jit(lambda v: v + 1.0)
+    _ = f_empty.call_numpy(empty)
+    out_empty = f_empty.call_numpy(empty)
+    self.assertIs(type(out_empty), np.ndarray)
+    self.assertEqual(out_empty.shape, (0, 4))
+    self.assertFalse(out_empty.flags.writeable)
+
+    f_none = jax.jit(lambda v: None)
+    self.assertIsNone(f_none.call_numpy(x_al))
+    self.assertIsNone(f_none.call_numpy(x_al))
+
+    f_static = jax.jit(
+        lambda v, *, op: v + 1.0 if op == "add" else v * 3.0,
+        static_argnames=("op",),
+    )
+    _ = f_static.call_numpy(x_al, op="add")
+    _ = f_static.call_numpy(x_al, op="mul")
+    self.assertAllClose(f_static.call_numpy(x_al, op="add"), x_al + 1.0)
+    self.assertAllClose(f_static.call_numpy(x_al, op="mul"), x_al * 3.0)
+
+  def test_call_numpy_fallbacks_guards_transforms_and_debug_nans(self):
+    # > 256 KiB working set and YNN dot fusion fall back cleanly to device_get.
+    big = _aligned_array((100_000,), dtype=np.float32, seed=60)
+    f_big = jax.jit(lambda v: v * 2.0 + 0.5)
+    _ = f_big.call_numpy(big)
+    out_big = f_big.call_numpy(big)
+    self.assertIs(type(out_big), np.ndarray)
+    self.assertFalse(out_big.flags.writeable)
+    self.assertAllClose(out_big, big * 2.0 + 0.5)
+
+    m_a = _aligned_array((32, 32), dtype=np.float32, seed=61)
+    m_b = _aligned_array((32, 32), dtype=np.float32, seed=62)
+    f_dot = jax.jit(jnp.dot)
+    _ = f_dot.call_numpy(m_a, m_b)
+    out_dot = f_dot.call_numpy(m_a, m_b)
+    self.assertIs(type(out_dot), np.ndarray)
+    self.assertAllClose(out_dot, m_a @ m_b, atol=1e-4, rtol=1e-4)
+
+    # Internal device_put counter, transfer guards, disable_jit, debug_nans.
+    f = jax.jit(lambda x: jnp.sin(x) + 1.0)
+    arr = np.linspace(0.1, 1.0, 16, dtype=np.float32)
+    ja = jax.device_put(arr)
+    _ = f.call_numpy(arr)
+    _ = f.call_numpy(ja)
+
+    with jtu.count_internal_device_puts() as counts:
+      got = f.call_numpy(arr)
+    self.assertEqual(counts(), {"device_put_with_device": 1})
+    self.assertAllClose(got, np.sin(arr) + 1.0, atol=1e-5)
+
+    with jtu.count_internal_device_puts() as counts_ja:
+      _ = f.call_numpy(ja)
+    self.assertEqual(counts_ja(), {})
+
+    # On CPU, outputs reside in zero-copyable host memory (no D2H transfer even
+    # under "disallow_explicit"), while host-to-device ndarray inputs are still
+    # guarded on both unwarmed Call 1 and warmed Call 2.
+    with jax.transfer_guard("disallow"):
+      self.assertAllClose(f.call_numpy(ja), np.sin(arr) + 1.0, atol=1e-5)
+      with self.assertRaises(Exception):
+        f.call_numpy(arr)
+
+    f_fresh = jax.jit(lambda x: jnp.cos(x) + 2.0)
+    with jax.transfer_guard("disallow_explicit"):
+      self.assertAllClose(
+          f_fresh.call_numpy(ja), np.cos(arr) + 2.0, atol=1e-5
+      )  # unwarmed Call 1
+      self.assertAllClose(
+          f_fresh.call_numpy(ja), np.cos(arr) + 2.0, atol=1e-5
+      )  # warmed Call 2
+      with self.assertRaises(Exception):
+        f_fresh.call_numpy(arr)
+      with self.assertRaises(Exception):
+        f.call_numpy(arr)
+
+    with jax.disable_jit():
+      out_eager = f.call_numpy(arr)
+      self.assertIs(type(out_eager), np.ndarray)
+      self.assertAllClose(out_eager, np.sin(arr) + 1.0, atol=1e-5)
+
+    f_div = jax.jit(jnp.divide)
+    ones = np.ones(4, dtype=np.float32)
+    zeros = np.zeros(4, dtype=np.float32)
+    _ = f_div.call_numpy(ones, ones)
+    with jax.debug_nans(True):
+      with self.assertRaises(FloatingPointError):
+        f_div.call_numpy(zeros, zeros)
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+      with jax.profiler.trace(tmpdir):
+        out_prof = f.call_numpy(arr)
+        self.assertIs(type(out_prof), np.ndarray)
+        self.assertAllClose(out_prof, np.sin(arr) + 1.0, atol=1e-5)
+
+    # Composition with JAX transformations (vmap & grad).
+    batch = _aligned_array((4, 16), dtype=np.float32, seed=63)
+    vmapped = jax.vmap(f.call_numpy)(batch)
+    self.assertAllClose(vmapped, np.sin(batch) + 1.0, atol=1e-5)
+    f_scalar = jax.jit(lambda z: jnp.sum(z * z))
+    grad_val = jax.grad(f_scalar.call_numpy)(arr)
+    self.assertAllClose(grad_val, 2.0 * arr, atol=1e-5)
+
+  def test_compiled_call_numpy_older_jaxlib_fallback_and_concurrency(self):
+    bias = _aligned_array((64,), dtype=np.float32, seed=70)
+    f = jax.jit(lambda x, y: jax.nn.sigmoid(x * y + bias))
+    x0 = _aligned_array((64,), dtype=np.float32, seed=71)
+    y0 = _aligned_array((64,), dtype=np.float32, seed=72)
+    expected0 = 1.0 / (1.0 + np.exp(-(x0 * y0 + bias)))
+
+    # Calling compiled.call_numpy directly on a fresh Compiled object.
+    compiled = f.lower(x0, y0).compile()
+    c_out0 = compiled.call_numpy(x0, y0)
+    c_out1 = compiled.call_numpy(x0, y0)
+    self.assertIs(type(c_out0), np.ndarray)
+    self.assertIs(type(c_out1), np.ndarray)
+    self.assertFalse(c_out1.flags.writeable)
+    self.assertEqual(c_out1.ctypes.data % 64, 0)
+    self.assertAllClose(c_out0, expected0, atol=1e-5)
+    self.assertAllClose(c_out1, expected0, atol=1e-5)
+
+    # Simulated older jaxlib (< 543) fallbacks on Compiled and pjit.
+    compiled_compat = f.lower(x0, y0).compile()
+    with mock.patch.object(stages._lib, "jaxlib_extension_version", 542):
+      compat_out = compiled_compat.call_numpy(x0, y0)
+    self.assertIs(type(compat_out), np.ndarray)
+    self.assertAllClose(compat_out, expected0, atol=1e-5)
+
+    pjit_fallback_out = pjit.jit_call_numpy(f, x0, y0)
+    self.assertIs(type(pjit_fallback_out), np.ndarray)
+    self.assertAllClose(pjit_fallback_out, expected0, atol=1e-5)
+
+    # Warm JIT cache and test 8-thread concurrent call_numpy execution.
+    _ = f.call_numpy(x0, y0)
+    cnp_bound = f.call_numpy
+
+    def worker(tid):
+      xa = _aligned_array((64,), dtype=np.float32, seed=300 + tid)
+      ya = _aligned_array((64,), dtype=np.float32, seed=400 + tid)
+      exp = 1.0 / (1.0 + np.exp(-(xa * ya + bias)))
+      for _ in range(25):
+        got = cnp_bound(xa, ya)
+        assert type(got) is np.ndarray
+        np.testing.assert_allclose(got, exp, atol=1e-5, rtol=1e-5)
+        got_aot = compiled.call_numpy(xa, ya)
+        assert type(got_aot) is np.ndarray
+        np.testing.assert_allclose(got_aot, exp, atol=1e-5, rtol=1e-5)
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+      futures = [pool.submit(worker, i) for i in range(8)]
+      for fut in futures:
+        fut.result()
 
 
 if __name__ == "__main__":

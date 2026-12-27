@@ -50,6 +50,7 @@ from jax._src.interpreters import batching
 from jax._src.interpreters import mlir
 from jax._src.interpreters import partial_eval as pe
 from jax._src.layout import AutoLayoutSingleton, Format, Layout
+from jax._src import lib as _lib
 from jax._src.lib import _jax
 from jax._src.lib import hlo
 from jax._src.lib import xla_client as xc
@@ -826,6 +827,7 @@ class Compiled(Stage):
       "_no_kwargs",
       "_params",
       "_call",
+      "_call_numpy",
   ]
 
   # PyTree of ArgInfo, including dead args, but not const_args
@@ -835,6 +837,7 @@ class Compiled(Stage):
   _no_kwargs: bool
   _params: CompiledCallParams
   _call: Any
+  _call_numpy: Any
 
   def __init__(self, executable, const_args: list[ArrayLike],
                args_info, out_tree, no_kwargs=False, in_types=None, out_types=None):
@@ -846,6 +849,7 @@ class Compiled(Stage):
         self._executable, self._no_kwargs, self.in_tree, self.out_tree,
         const_args, in_types, out_types)
     self._call = None
+    self._call_numpy = None
 
   def as_text(self) -> str | None:
     """A human-readable text representation of this executable.
@@ -1042,26 +1046,56 @@ class Compiled(Stage):
 
     return outs, out_flat, args_flat
 
+  def _init_call(self):
+    call = self._executable.create_cpp_call(self._params)
+    if call is None:
+      params = self._params._replace(
+          const_args=list(
+              self._executable.shard_const_args(self._params.const_args)
+          )
+      )
+
+      def cpp_call_fallback(*args, **kwargs):
+        outs, _, _ = Compiled.call(params, *args, **kwargs)
+        return outs
+
+      call = cpp_call_fallback
+    self._call = call
+    return call
+
   def __call__(self, *args, **kwargs):
     call = self._call
     if call is None:
-      call = self._executable.create_cpp_call(self._params)
-      if call is None:
-        params = self._params._replace(
-            const_args=list(
-                self._executable.shard_const_args(self._params.const_args)
-            )
-        )
-
-        def cpp_call_fallback(*args, **kwargs):
-          outs, _, _ = Compiled.call(params, *args, **kwargs)
-          return outs
-
-        call = cpp_call_fallback
-      self._call = call
+      call = self._init_call()
     if not kwargs:
       return call(*args)
     return call(*args, **kwargs)
+
+  def call_numpy(self, *args, **kwargs):
+    """Executes the compiled computation and returns host NumPy array(s)."""
+    call_np = self._call_numpy
+    if call_np is None:
+      call = self._call
+      if call is None:
+        call = self._init_call()
+      cnp = (
+          getattr(call, "call_numpy", None)
+          if _lib.jaxlib_extension_version >= 543
+          else None
+      )
+      if callable(cnp):
+        call_np = cnp
+      else:
+        from jax._src import api  # pyrefly: ignore[missing-import]
+
+        def call_numpy_fallback(*a, **kw):
+          return api.device_get(call(*a, **kw))
+
+        call_np = call_numpy_fallback
+      self._call_numpy = call_np
+    if not kwargs:
+      return call_np(*args)
+    return call_np(*args, **kwargs)
 
 # TODO(mattjj): de-dup with partial_eval.py
 def raise_lo_outs(hi_avals, lo_outs):

@@ -370,6 +370,10 @@ class PjitFunction {
   absl::StatusOr<nb::object> Call(nb::handle callable, PyObject* const* args,
                                   size_t nargs, PyObject* kwnames);
 
+  absl::StatusOr<nb::object> CallNumpy(nb::handle callable,
+                                       PyObject* const* args, size_t nargs,
+                                       PyObject* kwnames);
+
   void InitExecutables();
 
   void ClearPythonReferences();
@@ -421,6 +425,11 @@ class PjitFunction {
   }
 
  private:
+  absl::StatusOr<nb::object> CallImpl(nb::handle callable,
+                                      PyObject* const* args, size_t nargs,
+                                      PyObject* kwnames, bool numpy_output,
+                                      bool* out_is_direct_numpy);
+
   absl::Status ComputeCallSignature(
       absl::Span<nb::object const> flat_dynamic_args, bool enable_x64,
       CallSignature& call_signature);
@@ -664,6 +673,33 @@ absl::StatusOr<absl::InlinedVector<xla::ifrt::ArrayRef, 4>> PrepareIfrtInputs(
 absl::StatusOr<nb::object> PjitFunction::Call(nb::handle callable,
                                               PyObject* const* args,
                                               size_t nargs, PyObject* kwnames) {
+  return CallImpl(callable, args, nargs, kwnames, /*numpy_output=*/false,
+                  /*out_is_direct_numpy=*/nullptr);
+}
+
+absl::StatusOr<nb::object> PjitFunction::CallNumpy(nb::handle callable,
+                                                   PyObject* const* args,
+                                                   size_t nargs,
+                                                   PyObject* kwnames) {
+  bool is_direct_numpy = false;
+  ABSL_ASSIGN_OR_RETURN(
+      nb::object out,
+      CallImpl(callable, args, nargs, kwnames, /*numpy_output=*/true,
+               &is_direct_numpy));
+  if (!out.ptr() || is_direct_numpy) {
+    return out;
+  }
+  static xla::SafeStatic<nb::object> device_get_fn_init;
+  const nb::object& device_get_fn = device_get_fn_init.Get([]() {
+    return std::make_unique<nb::object>(
+        nb::module_::import_("jax._src.api").attr("device_get"));
+  });
+  return device_get_fn(out);
+}
+
+absl::StatusOr<nb::object> PjitFunction::CallImpl(
+    nb::handle callable, PyObject* const* args, size_t nargs,
+    PyObject* kwnames, bool numpy_output, bool* out_is_direct_numpy) {
   tsl::profiler::TraceMe traceme(
       [&] { return absl::StrCat("PjitFunction(", function_name_, ")"); });
 
@@ -870,10 +906,29 @@ absl::StatusOr<nb::object> PjitFunction::Call(nb::handle callable,
     }
   }
 
-  PyUserContextScope user_context_scope;
-  if (cache_entry->cpu_inline_plan != nullptr && recovery_scope == nullptr &&
+  const bool can_try_inline =
+      cache_entry->cpu_inline_plan != nullptr && recovery_scope == nullptr &&
       !tsl::profiler::TraceMeRecorder::Active() &&
-      !GetPostHook().has_value() && !HasCustomExecutionOptions()) {
+      !GetPostHook().has_value() && !HasCustomExecutionOptions();
+  if (numpy_output && can_try_inline) {
+    ABSL_ASSIGN_OR_RETURN(
+        std::optional<nb::object> inline_np_out,
+        cache_entry->cpu_inline_plan->TryExecuteNumpy(
+            cache_entry->executable_devices, cache_entry->const_args,
+            flat_dynamic_args, cache_entry->kept_var_bitvec,
+            cache_entry->all_args_kept, enable_x64, cache_entry->out_dtypes,
+            cache_entry->out_shapes, cache_entry->out_pytree_def,
+            cache_entry->single_leaf_output));
+    if (inline_np_out.has_value()) {
+      if (out_is_direct_numpy != nullptr) {
+        *out_is_direct_numpy = true;
+      }
+      return *std::move(inline_np_out);
+    }
+  }
+
+  PyUserContextScope user_context_scope;
+  if (!numpy_output && can_try_inline) {
     ABSL_ASSIGN_OR_RETURN(
         std::optional<nb::object> inline_out,
         cache_entry->cpu_inline_plan->TryExecute(
@@ -1279,6 +1334,40 @@ PyObject* PjitFunction_tp_vectorcall(PyObject* callable, PyObject* const* args,
   }
 }
 
+PyObject* PjitFunction_call_numpy(PyObject* callable, PyObject* const* args,
+                                  Py_ssize_t nargs, PyObject* kwnames) {
+  PjitFunctionObject* o = reinterpret_cast<PjitFunctionObject*>(callable);
+  if (!o->fun_initialized) {
+    PyErr_SetString(PyExc_TypeError, "Uninitialized PjitFunction");
+    return nullptr;
+  }
+  tsl::profiler::TraceMe traceme([&] {
+    return absl::StrCat("PjitFunction::call_numpy(", o->fun.function_name(),
+                        ")");
+  });
+  try {
+    absl::StatusOr<nb::object> out = o->fun.CallNumpy(
+        callable, args, static_cast<size_t>(nargs), kwnames);
+    if (!out.ok()) {
+      PyErr_SetString(PyExc_ValueError, out.status().ToString().c_str());
+      return nullptr;
+    }
+    return out.value().release().ptr();
+  } catch (nb::python_error& e) {
+    e.restore();
+    return nullptr;
+  } catch (nb::cast_error& e) {
+    PyErr_SetString(PyExc_ValueError, e.what());
+    return nullptr;
+  } catch (std::invalid_argument& e) {
+    PyErr_SetString(PyExc_ValueError, e.what());
+    return nullptr;
+  } catch (std::runtime_error& e) {
+    PyErr_SetString(PyExc_ValueError, e.what());
+    return nullptr;
+  }
+}
+
 PyObject* PjitFunction_tp_new(PyTypeObject* subtype, PyObject* args,
                               PyObject* kwds) {
   PjitFunctionObject* self =
@@ -1436,6 +1525,13 @@ nb::object MakePjitFunction(
 // PjitFunction. Increment these if changing them.
 const int kPjitFunctionPickleVersion = 1;
 
+PyMethodDef PjitFunction_methods[] = {
+    {"call_numpy", reinterpret_cast<PyCFunction>(PjitFunction_call_numpy),
+     METH_FASTCALL | METH_KEYWORDS,
+     "Executes the compiled function and returns host NumPy array(s)."},
+    {nullptr, nullptr, 0, nullptr},
+};
+
 PyMemberDef PjitFunction_members[] = {
     {"__vectorcalloffset__", T_PYSSIZET,
      static_cast<Py_ssize_t>(offsetof(PjitFunctionObject, vectorcall)),
@@ -1452,6 +1548,7 @@ PyType_Slot PjitFunction_slots[] = {
     {Py_tp_descr_get, reinterpret_cast<void*>(PjitFunction_tp_descr_get)},
     {Py_tp_call, reinterpret_cast<void*>(PyVectorcall_Call)},
     {Py_tp_repr, reinterpret_cast<void*>(PjitFunction_tp_repr)},
+    {Py_tp_methods, reinterpret_cast<void*>(PjitFunction_methods)},
     {Py_tp_members, reinterpret_cast<void*>(PjitFunction_members)},
     {0, nullptr},
 };

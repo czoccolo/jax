@@ -175,6 +175,13 @@ void SetTypedFloatType(nanobind::object t);
 void SetTypedComplexType(nanobind::object t);
 void SetTypedNdArrayType(nanobind::object t);
 
+PyObject* GetTypedIntType();
+PyObject* GetTypedFloatType();
+PyObject* GetTypedComplexType();
+PyObject* GetTypedNdArrayType();
+
+void IncrementDevicePutWithDeviceCount(int count = 1);
+
 bool GetEnableX64();
 void SetEnableX64State(nb_class_ptr<Config> config);
 

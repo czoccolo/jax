@@ -55,9 +55,10 @@ limitations under the License.
 #include "nanobind/stl/string_view.h"  // IWYU pragma: keep
 #include "nanobind/stl/vector.h"  // IWYU pragma: keep
 #include "jaxlib/call_location.h"
-#include "jaxlib/execution_options.h"
 #include "jaxlib/config.h"
+#include "jaxlib/cpu_inline_executor.h"
 #include "jaxlib/donation_recovery.h"
+#include "jaxlib/execution_options.h"
 #include "jaxlib/free_threading.h"
 #include "jaxlib/guard_lib.h"
 #include "jaxlib/jax_jit.h"
@@ -129,6 +130,7 @@ struct PjitCacheEntry {
   bool all_args_kept = true;
   bool has_in_device_local_layouts = false;
   bool single_leaf_output = false;
+  std::unique_ptr<CpuInlinePlan> cpu_inline_plan;
 
   // Ensures a single thread performs the compilation for a given executable.
   //
@@ -869,6 +871,24 @@ absl::StatusOr<nb::object> PjitFunction::Call(nb::handle callable,
   }
 
   PyUserContextScope user_context_scope;
+  if (cache_entry->cpu_inline_plan != nullptr && recovery_scope == nullptr &&
+      !tsl::profiler::TraceMeRecorder::Active() &&
+      !GetPostHook().has_value() && !HasCustomExecutionOptions()) {
+    ABSL_ASSIGN_OR_RETURN(
+        std::optional<nb::object> inline_out,
+        cache_entry->cpu_inline_plan->TryExecute(
+            *cache_entry->executable, cache_entry->executable_devices,
+            cache_entry->const_args, flat_dynamic_args,
+            cache_entry->kept_var_bitvec, cache_entry->all_args_kept,
+            enable_x64, cache_entry->out_avals, cache_entry->out_weak_types,
+            cache_entry->out_dtypes, cache_entry->out_shapes,
+            cache_entry->out_shardings, cache_entry->out_committed,
+            cache_entry->out_pytree_def, cache_entry->single_leaf_output));
+    if (inline_out.has_value()) {
+      return *std::move(inline_out);
+    }
+  }
+
   // A vector of [num_inputs].
   auto num_args_arrays =
       PrepareIfrtInputs(*cache_entry, flat_dynamic_args, enable_x64,
@@ -1115,6 +1135,16 @@ void PjitFunction::PopulateCacheEntry(PjitCacheEntry& cache_entry,
   cache_entry.const_args.reserve(nb::len(const_args));
   for (nb::handle ca : const_args) {
     cache_entry.const_args.push_back(nb::borrow(ca));
+  }
+
+  if (!cache_entry.fall_back_to_python &&
+      !cache_entry.has_in_device_local_layouts &&
+      cache_entry.single_data_device != nullptr &&
+      cache_entry.executable != nullptr) {
+    cache_entry.cpu_inline_plan = CpuInlinePlan::TryBuild(
+        *cache_entry.executable, cache_entry.single_data_device,
+        cache_entry.in_shardings, cache_entry.out_avals, cache_entry.out_dtypes,
+        cache_entry.out_shapes, cache_entry.out_shardings);
   }
 }
 

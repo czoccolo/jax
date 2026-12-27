@@ -98,6 +98,13 @@ AttributeMap AttributeMapFromPyDict(nb::dict dict) {
 
 }  // namespace
 
+bool HasCustomExecutionOptions() {
+  if (!execution_options_state.ptr()) {
+    return false;
+  }
+  return !execution_options_state->Get().is_none();
+}
+
 void PopulateExecutionOptions(xla::ifrt::ExecuteOptions& options) {
   if (!execution_options_state.ptr()) {
     return;

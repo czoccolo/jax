@@ -21,6 +21,10 @@ limitations under the License.
 
 namespace jax {
 
+// Returns true if non-empty custom execution options are configured for the
+// current thread. Requires the GIL (or an attached thread state).
+bool HasCustomExecutionOptions();
+
 // Merges the current config's execution options (if any) into `options`.
 // Requires the GIL (or an attached thread state under free-threading).
 void PopulateExecutionOptions(xla::ifrt::ExecuteOptions& options);

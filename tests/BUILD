@@ -258,6 +258,16 @@ jax_multiplatform_test(
 )
 
 jax_multiplatform_test(
+    name = "cpu_inline_execution_test",
+    srcs = ["cpu_inline_execution_test.py"],
+    deps = py_deps([
+        "absl/testing",
+        "ml_dtypes",
+        "numpy",
+    ]),
+)
+
+jax_multiplatform_test(
     name = "debug_nans_test",
     srcs = ["debug_nans_test.py"],
     deps = py_deps([

@@ -1651,6 +1651,15 @@ nb::object CanonicalizeValue(nb::handle x) {
   throw nb::python_error();
 }
 
+PyObject* GetTypedIntType() { return typed_int_type.ptr(); }
+PyObject* GetTypedFloatType() { return typed_float_type.ptr(); }
+PyObject* GetTypedComplexType() { return typed_complex_type.ptr(); }
+PyObject* GetTypedNdArrayType() { return typed_ndarray_type.ptr(); }
+
+void IncrementDevicePutWithDeviceCount(int count) {
+  GetDevicePutInfo().device_put_with_device += count;
+}
+
 absl::flat_hash_map<std::string, int64_t> DevicePutInfo::GetInfo() {
   const DevicePutInfo& info = GetDevicePutInfo();
   return absl::flat_hash_map<std::string, int64_t>({

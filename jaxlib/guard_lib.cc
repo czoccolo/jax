@@ -190,6 +190,19 @@ absl::Status ApplyTransferGuardToDeviceToHost(
   return absl::OkStatus();
 }
 
+ScopedExplicitDevicePut::ScopedExplicitDevicePut(bool enabled)
+    : enabled_(enabled), prev_(thread_local_state.explicit_device_put) {
+  if (enabled_) {
+    thread_local_state.explicit_device_put = true;
+  }
+}
+
+ScopedExplicitDevicePut::~ScopedExplicitDevicePut() {
+  if (enabled_) {
+    thread_local_state.explicit_device_put = prev_;
+  }
+}
+
 GarbageCollectionGuardLevel GetGarbageCollectArrayGuard() {
   auto level = thread_local_state.garbage_collect_array;
   if (!level.has_value()) {

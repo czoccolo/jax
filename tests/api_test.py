@@ -11067,6 +11067,90 @@ class EagerDevicePutGetFastPathTest(jtu.JaxTestCase):
         self.assertIsInstance(got_tree[f"k{i}"], np.ndarray)
         self.assertArraysEqual(got_tree[f"k{i}"], np.full((4,), i, np.float32))
 
+  @staticmethod
+  def _make_64b_aligned(shape, dtype):
+    dt = np.dtype(dtype)
+    n = int(np.prod(shape))
+    pad = max(1, 64 // dt.itemsize) + 8
+    raw = np.arange(n + pad, dtype=dt)
+    ptr = raw.__array_interface__["data"][0]
+    offset = ((64 - (ptr % 64)) % 64) // dt.itemsize
+    return raw[offset : offset + n].reshape(shape)
+
+  def test_host_to_device_single_and_pytree_and_constructors(self):
+    dev = jax.devices()[0]
+    aligned = self._make_64b_aligned((64,), np.float32)
+    orig = aligned.copy()
+
+    # Single-leaf device_put with may_alias=False must copy on ext >= 542
+    ja_copy = jax.device_put(aligned, device=dev, may_alias=False)
+    self.assertTrue(ja_copy._committed)
+    if jax._src.lib.jaxlib_extension_version >= 542:
+      aligned[0] = -777.0
+      self.assertArraysEqual(ja_copy, orig)
+      aligned[:] = orig
+
+    # 8-leaf PyTree of NumPy arrays (#16905)
+    tree8_np = {f"k{i}": self._make_64b_aligned((16,), np.float32) + i
+                for i in range(8)}
+    tree8_out = jax.device_put(tree8_np, device=dev)
+    self.assertEqual(set(tree8_out.keys()), set(tree8_np.keys()))
+    for k, v in tree8_np.items():
+      self.assertTrue(tree8_out[k]._committed)
+      self.assertArraysEqual(tree8_out[k], v)
+
+    # jnp.array defaults to copy=True and must not alias mutable NumPy memory
+    arr_copied = jnp.array(aligned)
+    arr_as_copied = jnp.asarray(aligned, copy=True)
+    if (
+        jax.default_backend() == "cpu"
+        and jax._src.lib.jaxlib_extension_version >= 542
+    ):
+      arr_zero = jnp.asarray(aligned)
+      self.assertEqual(
+          arr_zero.unsafe_buffer_pointer(),
+          aligned.__array_interface__["data"][0],
+      )
+    aligned[0] = -999.0
+    self.assertArraysEqual(arr_copied, orig)
+    self.assertArraysEqual(arr_as_copied, orig)
+    aligned[:] = orig
+
+    # Python scalar weak_type=True vs NumPy scalar weak_type=False
+    s_py = jnp.asarray(1.5)
+    s_np = jnp.asarray(np.float32(1.5))
+    self.assertTrue(s_py.aval.weak_type)
+    self.assertFalse(s_np.aval.weak_type)
+    with self.assertRaises(OverflowError):
+      jnp.asarray(10**30)
+
+    # Explicit mesh context must produce NamedSharding, not SingleDeviceSharding
+    mesh = jax.make_mesh(
+        (1,), ("x",), axis_types=(jax.sharding.AxisType.Explicit,)
+    )
+    with jax.set_mesh(mesh):
+      m_as = jnp.asarray(orig)
+      self.assertIsInstance(m_as.sharding, jax.sharding.NamedSharding)
+
+    # debug_nans must still raise on NaN inputs
+    with jax.debug_nans(True):
+      with self.assertRaises(FloatingPointError):
+        jnp.asarray(np.array([np.nan], dtype=np.float32))
+
+  def test_legacy_jaxlib_extension_fallback(self):
+    dev = jax.devices()[0]
+    arr = self._make_64b_aligned((16,), np.float32)
+    orig_ver = jax._src.lib.jaxlib_extension_version
+    try:
+      jax._src.lib.jaxlib_extension_version = 541
+      out = jax.device_put(arr, device=dev)
+      self.assertTrue(out._committed)
+      self.assertArraysEqual(out, arr)
+      out_as = jnp.asarray(arr)
+      self.assertArraysEqual(out_as, arr)
+    finally:
+      jax._src.lib.jaxlib_extension_version = orig_ver
+
 
 if __name__ == '__main__':
   absltest.main(testLoader=jtu.JaxTestLoader())

@@ -44,6 +44,7 @@ from jax._src.tree_util import (
     tree_leaves, Partial, PyTreeDef, keystr, generate_key_paths,
     tree_flatten_with_path, equality_errors_pytreedef, register_pytree_node,
     register_dataclass, treedef_is_strict_leaf, flatten_one_level)
+from jax._src import abstract_arrays
 from jax._src import config
 from jax._src import core
 from jax._src import dispatch
@@ -52,6 +53,9 @@ from jax._src import basearray
 from jax._src import distributed
 from jax._src import dtypes
 from jax._src.dtypes import canonicalize_value
+from jax._src import lib
+from jax._src import literals
+from jax._src import mesh as mesh_lib
 from jax._src import sharding_impls
 from jax._src import source_info_util
 from jax._src import traceback_util
@@ -2637,38 +2641,167 @@ def device_put_replicated(x: Any, devices: Sequence[xc.Device]):  # noqa: F811
 
 _FAST_DP_FALLBACK = object()
 
+_UNSUPPORTED_CPP_DP_DTYPES: frozenset[np.dtype] = frozenset(
+    np.dtype(d)
+    for d in (
+        dtypes.float0,
+        getattr(dtypes, "complex32", None),
+        getattr(dtypes, "bcomplex32", None),
+    )
+    if d is not None
+)
+
+_FAST_XLA_DTYPES: frozenset[np.dtype] = frozenset(
+    d
+    for d in dtypes._jax_dtype_set
+    if d not in _UNSUPPORTED_CPP_DP_DTYPES
+    and not dtypes.is_string_or_bytes_dtype(d)
+)
+
+_UNSUPPORTED_CPP_DP_SCALARS: frozenset[type] = frozenset(
+    {np.void}
+    | {
+        np.dtype(d).type
+        for d in (
+            getattr(dtypes, "float8_e5m3fnu", None),
+            getattr(dtypes, "complex32", None),
+            getattr(dtypes, "bcomplex32", None),
+        )
+        if d is not None
+    }
+)
+
+_FAST_NUMPY_SCALAR_TYPES: frozenset[type] = frozenset(
+    t
+    for t in abstract_arrays.numpy_scalar_types
+    if t not in _UNSUPPORTED_CPP_DP_SCALARS
+)
+
 
 @util.cache(max_size=128, trace_context_in_key=False)
 def _cached_single_device_sharding(
     dev: xc.Device,
-) -> sharding_impls.SingleDeviceSharding:
-  return sharding_impls.make_single_device_sharding(dev)
+) -> tuple[sharding_impls.SingleDeviceSharding, list[xc.Device]]:
+  return sharding_impls.make_single_device_sharding(dev), [dev]
 
 
 def _resolve_single_device_target(
     device: Any,
-) -> tuple[xc.Device, sharding_impls.SingleDeviceSharding, bool] | None:
-  """Resolves a uniform single-device target to (dev, sharding, committed)."""
+) -> tuple[list[xc.Device], sharding_impls.SingleDeviceSharding, bool] | None:
+  """Resolves a uniform single-device target to ([dev], sharding, committed)."""
   if isinstance(device, xc.Device):
     if device.process_index != device.client.process_index():
       return None
-    return device, _cached_single_device_sharding(device), True
+    sharding, dev_list = _cached_single_device_sharding(device)
+    return dev_list, sharding, True
   if type(device) is sharding_impls.SingleDeviceSharding:
     if not device.is_fully_addressable:
       return None
-    target_dev = device._device
-    default_sharding = _cached_single_device_sharding(target_dev)
+    default_sharding, dev_list = _cached_single_device_sharding(device._device)
     if device._memory_kind != default_sharding._memory_kind:
       return None
-    return target_dev, device, True
+    return dev_list, device, True
   return None
+
+
+def _can_cpp_single_device_put_leaf(x: Any) -> bool:
+  """Returns True if `x` can be transferred via extended batched_device_put."""
+  tp = type(x)
+  if tp is np.ndarray:
+    return x.dtype in _FAST_XLA_DTYPES
+  if tp in (float, int, bool, complex) or tp in _FAST_NUMPY_SCALAR_TYPES:
+    return True
+  if tp is literals.TypedNdArray:
+    aval = x.aval
+    return (
+        aval.dtype in _FAST_XLA_DTYPES
+        and aval.sharding.mesh.empty
+        and aval.memory_space is core.MemorySpace.Device
+    )
+  if tp is array.ArrayImpl:
+    x_sharding = x._sharding
+    if (
+        type(x_sharding) is not sharding_impls.SingleDeviceSharding
+        or not x_sharding.is_fully_addressable
+        or x.is_deleted()
+        or dtypes.issubdtype(x.aval.dtype, dtypes.extended)
+        or not x.aval.sharding.mesh.empty
+        or x.aval.memory_space is not core.MemorySpace.Device
+    ):
+      return False
+    src_default, _ = _cached_single_device_sharding(x_sharding._device)
+    return x_sharding._memory_kind == src_default._memory_kind
+  return False
+
+
+def _cpp_single_device_put_leaf(
+    x: Any,
+    target_dev_list: list[xc.Device] | None,
+    target_sharding: sharding_impls.SingleDeviceSharding | None,
+    committed: bool,
+    force_copy: bool,
+    explicit_scope: bool,
+) -> Any:
+  """Transfers a pre-validated leaf via extended _jax.batched_device_put."""
+  tp = type(x)
+  if tp is array.ArrayImpl:
+    x_sharding = x._sharding
+    if not force_copy:
+      if target_sharding is None:
+        return x
+      if x_sharding == target_sharding and x._committed:
+        return x
+    if target_dev_list is None:
+      _, src_dev_list = _cached_single_device_sharding(x_sharding._device)
+      return _jax.batched_device_put(
+          x.aval,
+          x_sharding,
+          [x],
+          src_dev_list,
+          x._committed,
+          force_copy,
+          explicit_transfer_scope=explicit_scope,
+      )
+    return _jax.batched_device_put(
+        x.aval,
+        target_sharding,
+        [x],
+        target_dev_list,
+        True,
+        force_copy,
+        explicit_transfer_scope=explicit_scope,
+    )
+  if target_dev_list is None:
+    target_sharding, target_dev_list = _cached_single_device_sharding(
+        pxla.get_default_device()
+    )
+  if tp is literals.TypedNdArray:
+    return _jax.batched_device_put(
+        x.aval,
+        target_sharding,
+        [x.val],
+        target_dev_list,
+        committed,
+        force_copy,
+        enable_x64=True,
+        explicit_transfer_scope=explicit_scope,
+    )
+  return _jax.batched_device_put(
+      None,
+      target_sharding,
+      [x],
+      target_dev_list,
+      committed,
+      force_copy,
+      explicit_transfer_scope=explicit_scope,
+  )
 
 
 def _try_fast_array_device_put_leaf(
     x: Any,
     target_sharding: sharding_impls.SingleDeviceSharding | None,
 ) -> Any:
-  """Fast path for a single ArrayImpl leaf with force_copy=False."""
+  """Pure-Python fast path for a single ArrayImpl leaf with force_copy=False."""
   if type(x) is not array.ArrayImpl:
     return _FAST_DP_FALLBACK
   x_sharding = x._sharding
@@ -2693,38 +2826,111 @@ def _try_fast_device_put(
     device: Any,
     *,
     force_copy: bool,
+    explicit_scope: bool = True,
 ) -> Any:
   """Eager fast path for single-leaf and uniform-device pytree device_put."""
-  if force_copy or not core.trace_state_clean():
+  if not core.trace_state_clean():
     return _FAST_DP_FALLBACK
 
   if device is None:
-    target_sharding = None
+    target_dev_list, target_sharding, committed = None, None, False
   else:
     resolved = _resolve_single_device_target(device)
     if resolved is None:
       return _FAST_DP_FALLBACK
-    _, target_sharding, _ = resolved
+    target_dev_list, target_sharding, committed = resolved
 
+  has_cpp_single_dp = lib.jaxlib_extension_version >= 542
   tp = type(x)
-  if tp is array.ArrayImpl:
-    return _try_fast_array_device_put_leaf(x, target_sharding)
 
+  # Fast single-leaf ArrayImpl no-op / commit-only / copy path.
+  if tp is array.ArrayImpl:
+    if not force_copy:
+      res = _try_fast_array_device_put_leaf(x, target_sharding)
+      if res is not _FAST_DP_FALLBACK:
+        return res
+    if has_cpp_single_dp and _can_cpp_single_device_put_leaf(x):
+      return _cpp_single_device_put_leaf(
+          x, target_dev_list, target_sharding, committed, force_copy,
+          explicit_scope,
+      )
+    return _FAST_DP_FALLBACK
+
+  # Fast single-leaf host->device path via extended batched_device_put (>=542).
   if (
       tp is np.ndarray
+      or tp is literals.TypedNdArray
       or tp in (int, float, bool, complex)
       or isinstance(x, np.generic)
   ):
-    return _FAST_DP_FALLBACK
-
-  leaves, treedef = tree_flatten(x)
-  out_leaves = []
-  for leaf in leaves:
-    res = _try_fast_array_device_put_leaf(leaf, target_sharding)
-    if res is _FAST_DP_FALLBACK:
+    if (
+        not has_cpp_single_dp
+        or (not explicit_scope and dispatch.needs_check_special())
+        or not _can_cpp_single_device_put_leaf(x)
+    ):
       return _FAST_DP_FALLBACK
-    out_leaves.append(res)
-  return tree_unflatten(treedef, out_leaves)
+    return _cpp_single_device_put_leaf(
+        x, target_dev_list, target_sharding, committed, force_copy,
+        explicit_scope,
+    )
+
+  # Multi-leaf PyTree fast path (uniform single-device target).
+  leaves, treedef = tree_flatten(x)
+  if not leaves:
+    return tree_unflatten(treedef, [])
+
+  if not force_copy and all(type(leaf) is array.ArrayImpl for leaf in leaves):
+    out_leaves = []
+    all_fast = True
+    for leaf in leaves:
+      res = _try_fast_array_device_put_leaf(leaf, target_sharding)
+      if res is _FAST_DP_FALLBACK:
+        all_fast = False
+        break
+      out_leaves.append(res)
+    if all_fast:
+      return tree_unflatten(treedef, out_leaves)
+
+  if (
+      has_cpp_single_dp
+      and (explicit_scope or not dispatch.needs_check_special())
+      and all(_can_cpp_single_device_put_leaf(leaf) for leaf in leaves)
+  ):
+    if target_dev_list is None and any(
+        type(leaf) is not array.ArrayImpl for leaf in leaves
+    ):
+      host_sharding, host_dev_list = _cached_single_device_sharding(
+          pxla.get_default_device()
+      )
+    else:
+      host_dev_list, host_sharding = target_dev_list, target_sharding
+    out_leaves = [
+        _cpp_single_device_put_leaf(
+            leaf,
+            target_dev_list if type(leaf) is array.ArrayImpl else host_dev_list,
+            target_sharding if type(leaf) is array.ArrayImpl else host_sharding,
+            committed,
+            force_copy,
+            explicit_scope,
+        )
+        for leaf in leaves
+    ]
+    return tree_unflatten(treedef, out_leaves)
+
+  return _FAST_DP_FALLBACK
+
+
+def _try_fast_array_constructor_put(x: Any, *, force_copy: bool) -> Any:
+  """Eager fast path for jnp.asarray and jnp.array outside mesh contexts."""
+  if (
+      mesh_lib.device_context.value is not mesh_lib.empty_concrete_mesh
+      or mesh_lib.abstract_mesh_context_manager.value
+      is not mesh_lib.empty_abstract_mesh
+  ):
+    return _FAST_DP_FALLBACK
+  return _try_fast_device_put(
+      x, None, force_copy=force_copy, explicit_scope=False
+  )
 
 
 # TODO(mattjj): consider revising

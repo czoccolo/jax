@@ -1511,11 +1511,182 @@ absl::StatusOr<std::vector<PyArray>> PyArray::BatchedCopyToDeviceWithSharding(
   return results;
 }
 
+namespace {
+
+absl::Status ValidateDstDevice(const PyDevice* device) {
+  if (device == nullptr) {
+    return xla::InvalidArgument("Device cannot be None.");
+  }
+  if (device->client().get() == nullptr) {
+    return xla::InvalidArgument("Cannot copy to unattached devices.");
+  }
+  return absl::OkStatus();
+}
+
+DevicePutOptions MakeDevicePutOptions(
+    bool force_copy, xla::PjRtClient::HostBufferSemantics host_buffer_semantics,
+    bool squash_64bit_types) {
+  DevicePutOptions options;
+  options.squash_64bit_types = squash_64bit_types;
+  options.allow_zero_copy =
+      (!force_copy && (host_buffer_semantics ==
+                       ifrt::Client::HostBufferSemantics::kImmutableZeroCopy));
+  return options;
+}
+
+void ExtractAvalMetadata(nb::handle aval, bool& out_weak_type,
+                         xla::nb_dtype& out_dtype,
+                         std::vector<int64_t>& out_shape) {
+  out_weak_type = nb::cast<bool>(aval.attr("weak_type"));
+  out_dtype = nb::cast<xla::nb_dtype>(aval.attr("dtype"));
+  out_shape = nb::cast<std::vector<int64_t>>(aval.attr("shape"));
+}
+
+absl::Status ApplyDevicePutTransferGuard(nb::handle x, nb::handle aval,
+                                         nb::handle sharding) {
+  if (PyArray::IsPyArray(x)) {
+    PyArray py_array = nb::borrow<PyArray>(x);
+    auto d2d_formatter = [&py_array, &aval, &sharding] {
+      if (!aval.is_none()) {
+        return absl::StrCat(
+            "aval=", nb::cast<std::string_view>(nb::repr(aval)),
+            ", dst_sharding=", nb::cast<std::string_view>(nb::repr(sharding)));
+      }
+      return absl::StrCat(
+          "aval=", nb::cast<std::string_view>(nb::repr(py_array.aval())),
+          ", sharding=",
+          nb::cast<std::string_view>(nb::repr(py_array.sharding())),
+          ", dst_sharding=", nb::cast<std::string_view>(nb::repr(sharding)));
+    };
+    return ApplyTransferGuardToDeviceToDevice(d2d_formatter);
+  }
+  auto h2d_formatter = [&x, &aval, &sharding] {
+    if (!aval.is_none()) {
+      return absl::StrCat(
+          "aval=", nb::cast<std::string_view>(nb::repr(aval)),
+          ", dst_sharding=", nb::cast<std::string_view>(nb::repr(sharding)));
+    }
+    return absl::StrCat(
+        "type=", nb::cast<std::string_view>(nb::repr(x.type())),
+        ", dst_sharding=", nb::cast<std::string_view>(nb::repr(sharding)));
+  };
+  return ApplyTransferGuardToHostToDevice(h2d_formatter);
+}
+
+bool MatchesSingleDeviceSharding(nb::handle sharding,
+                                 const PyDevice* dst_device) {
+  if (!sharding.type().is(SingleDeviceSharding::type()) ||
+      !nb::inst_ready(sharding)) {
+    return false;
+  }
+  const auto* sds = nb::inst_ptr<const SingleDeviceSharding>(sharding);
+  const PyDevice* sds_dev = nullptr;
+  return nb::try_cast<const PyDevice*>(sds->device(), sds_dev) &&
+         sds_dev != nullptr && sds_dev->device() == dst_device->device();
+}
+
+// Mirrors Python's abstract_arrays._int_aval overflow check for Python ints.
+void CheckPythonIntOverflow(nb::handle x, bool jax_enable_x64) {
+  if (x.type().ptr() != reinterpret_cast<PyObject*>(&PyLong_Type)) {
+    return;
+  }
+  if (jax_enable_x64) {
+    int64_t val;
+    if (!nb::try_cast<int64_t>(x, val)) {
+      throw std::overflow_error(
+          absl::StrCat("Python int ", nb::cast<std::string>(nb::str(x)),
+                       " too large to convert to int64")
+              .c_str());
+    }
+  } else {
+    int32_t val;
+    if (!nb::try_cast<int32_t>(x, val)) {
+      throw std::overflow_error(
+          absl::StrCat("Python int ", nb::cast<std::string>(nb::str(x)),
+                       " too large to convert to int32")
+              .c_str());
+    }
+  }
+}
+
+// Single-device transfer fast path for PyArray::BatchedDevicePut.
+absl::StatusOr<PyArray> SingleDevicePutCore(
+    nb::handle x, const PyDevice* dst_device,
+    const ifrt::MemoryKind& dst_memory_kind, nb::object aval,
+    nb::object sharding, bool committed, bool force_copy,
+    xla::PjRtClient::HostBufferSemantics host_buffer_semantics,
+    bool jax_enable_x64) {
+  PyObject* const x_type = x.type().ptr();
+  const bool is_py_array = PyArray::IsPyArray(x);
+  if (!is_py_array && aval.is_none()) {
+    CheckPythonIntOverflow(x, jax_enable_x64);
+  }
+  ABSL_RETURN_IF_ERROR(ApplyDevicePutTransferGuard(x, aval, sharding));
+
+  GlobalPyRefManager()->MaybeCollectGarbage();
+  PyUserContextScope user_context_scope;
+
+  const bool src_py_array_weak_type =
+      is_py_array ? nb::borrow<PyArray>(x).weak_type() : false;
+
+  DevicePutOptions options = MakeDevicePutOptions(
+      force_copy, host_buffer_semantics,
+      /*squash_64bit_types=*/!is_py_array && !jax_enable_x64);
+
+  ABSL_ASSIGN_OR_RETURN(
+      DevicePutResult device_put_result,
+      DevicePutWithDevice(x, dst_device->client()->ifrt_client(),
+                          dst_device->device(), dst_memory_kind, options));
+  ifrt::ArrayRef& ifrt_array = device_put_result.ifrt_array;
+
+  if (!aval.is_none()) {
+    bool weak_type = false;
+    xla::nb_dtype dtype;
+    std::vector<int64_t> shape;
+    ExtractAvalMetadata(aval, weak_type, dtype, shape);
+    return PyArray(std::move(aval), weak_type, std::move(dtype),
+                   std::move(shape), std::move(sharding), dst_device->client(),
+                   std::move(ifrt_array), committed);
+  }
+
+  bool weak_type;
+  if (x_type == reinterpret_cast<PyObject*>(&PyBool_Type)) {
+    weak_type = false;
+  } else if (is_py_array) {
+    weak_type = src_py_array_weak_type;
+  } else if (x_type != reinterpret_cast<PyObject*>(&PyArray_Type) &&
+             x_type != reinterpret_cast<PyObject*>(&PyFloat_Type) &&
+             x_type != reinterpret_cast<PyObject*>(&PyLong_Type) &&
+             x_type != reinterpret_cast<PyObject*>(&PyComplex_Type) &&
+             PyObject_HasAttrString(x.ptr(), "weak_type")) {
+    weak_type = nb::cast<bool>(x.attr("weak_type"));
+  } else {
+    weak_type = device_put_result.weak_type;
+  }
+  absl::Span<const int64_t> shape_span = ifrt_array->shape().dims();
+  ShapedArrayCacheKey key;
+  key.dtype = ifrt_array->dtype();
+  key.dims = key.dtype.kind() == ifrt::DType::kToken
+                 ? std::vector<int64_t>{0}
+                 : std::vector<int64_t>(shape_span.begin(), shape_span.end());
+  key.weak_type = weak_type;
+  nb::object out_aval = MakeShapedArrayCached(key);
+  ABSL_ASSIGN_OR_RETURN(
+      xla::nb_dtype dtype,
+      xla::IfrtDtypeToDtypeWithTokenCanonicalization(key.dtype));
+  return PyArray(std::move(out_aval), weak_type, std::move(dtype),
+                 std::move(key.dims), std::move(sharding), dst_device->client(),
+                 std::move(ifrt_array), committed);
+}
+
+}  // namespace
+
 absl::StatusOr<PyArray> PyArray::BatchedDevicePut(
     nb::object aval, nb::object sharding, std::vector<nb::object> xs,
     absl::Span<const PyDevice* const> dst_devices, bool committed,
     bool force_copy, xla::PjRtClient::HostBufferSemantics host_buffer_semantics,
-    bool jax_enable_x64, std::optional<xla::Layout> layout) {
+    bool jax_enable_x64, std::optional<xla::Layout> layout,
+    bool explicit_transfer_scope) {
   if (dst_devices.size() != xs.size()) {
     throw nb::value_error(
         absl::StrCat("Argument sizes (xs and devices) must match %zu vs %zu",
@@ -1523,44 +1694,44 @@ absl::StatusOr<PyArray> PyArray::BatchedDevicePut(
             .c_str());
   }
   for (const PyDevice* device : dst_devices) {
-    if (device == nullptr) {
-      return xla::InvalidArgument("Device cannot be None.");
-    }
-    if (device->client().get() == nullptr) {
-      return xla::InvalidArgument("Cannot copy to unattached devices.");
-    }
+    ABSL_RETURN_IF_ERROR(ValidateDstDevice(device));
   }
-  auto transfer_guard_formatter = [&aval, &sharding] {
-    return absl::StrCat(
-        "aval=", nb::cast<std::string_view>(nb::repr(aval)),
-        ", dst_sharding=", nb::cast<std::string_view>(nb::repr(sharding)));
-  };
+
+  ScopedExplicitDevicePut explicit_scope(explicit_transfer_scope);
+
+  // Single-device SingleDeviceSharding fast path (supports aval=None).
+  if (xs.size() == 1 && !layout.has_value() &&
+      MatchesSingleDeviceSharding(sharding, dst_devices[0])) {
+    const ifrt::MemoryKind dst_memory_kind = ifrt::CanonicalizeMemoryKind(
+        GetMemoryKind(sharding), dst_devices[0]->device());
+    return SingleDevicePutCore(
+        xs[0], dst_devices[0], dst_memory_kind, std::move(aval),
+        std::move(sharding), committed, force_copy, host_buffer_semantics,
+        jax_enable_x64);
+  }
+  if (aval.is_none()) {
+    return xla::InvalidArgument(
+        "batched_device_put requires a non-None aval for multi-device or "
+        "custom-layout transfers.");
+  }
 
   GlobalPyRefManager()->CollectGarbage();
 
   PyUserContextScope user_context_scope;
 
-  DevicePutOptions options;
-  options.squash_64bit_types = !jax_enable_x64;
-  options.allow_zero_copy =
-      (!force_copy && (host_buffer_semantics ==
-                       ifrt::Client::HostBufferSemantics::kImmutableZeroCopy));
+  DevicePutOptions options = MakeDevicePutOptions(
+      force_copy, host_buffer_semantics, /*squash_64bit_types=*/!jax_enable_x64);
 
   std::vector<nb::handle> args;
   args.reserve(xs.size());
   for (const nb::object& x : xs) {
-    if (PyArray::IsPyArray(x)) {
-      ABSL_RETURN_IF_ERROR(
-          ApplyTransferGuardToDeviceToDevice(transfer_guard_formatter));
-    } else {
-      ABSL_RETURN_IF_ERROR(
-          ApplyTransferGuardToHostToDevice(transfer_guard_formatter));
-    }
+    ABSL_RETURN_IF_ERROR(ApplyDevicePutTransferGuard(x, aval, sharding));
     args.push_back(x);
   }
-  auto weak_type = nb::cast<bool>(aval.attr("weak_type"));
-  auto dtype = aval.attr("dtype");
-  auto shape = nb::cast<std::vector<int64_t>>(aval.attr("shape"));
+  bool weak_type = false;
+  xla::nb_dtype dtype;
+  std::vector<int64_t> shape;
+  ExtractAvalMetadata(aval, weak_type, dtype, shape);
   ABSL_ASSIGN_OR_RETURN(nb_class_ptr<PyDeviceList> py_device_list,
                         GetPyDeviceList(sharding));
 

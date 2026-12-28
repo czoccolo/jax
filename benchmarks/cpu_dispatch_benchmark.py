@@ -682,12 +682,12 @@ def run_benchmarks(
               2000,
           ),
       ]
-      if cpp_sdp is not None:
+      if ext_ver >= 542:
         bd_specs.append((
-            "cpp_single_device_put_raw",
-            "6. `_xla.single_device_put` direct (C++ fast path)",
-            lambda: cpp_sdp(
-                arr_aligned, cpu_dev, None, sds_cpu0, True, False,
+            "cpp_bdp_extended_raw",
+            "6. `_xla.batched_device_put(None, ..., explicit_scope=True)`",
+            lambda: cpp_bdp(
+                None, sds_cpu0, [arr_aligned], dev_list_cpu0, True, False,
                 explicit_transfer_scope=True,
             ),
             2000,

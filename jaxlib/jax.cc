@@ -1170,20 +1170,23 @@ NB_MODULE(_jax, m) {
          std::vector<const PyDevice*> dst_devices, bool committed,
          bool force_copy,
          xla::PjRtClient::HostBufferSemantics host_buffer_semantics,
-         std::optional<bool> enable_x64,
-         std::optional<xla::Layout> layout) -> nb::object {
+         std::optional<bool> enable_x64, std::optional<xla::Layout> layout,
+         bool explicit_transfer_scope) -> nb::object {
         return xla::ValueOrThrow(PyArray::BatchedDevicePut(
-            aval, sharding, std::move(xs), std::move(dst_devices), committed,
-            force_copy, host_buffer_semantics,
+            std::move(aval), std::move(sharding), std::move(xs),
+            std::move(dst_devices), committed, force_copy,
+            host_buffer_semantics,
             enable_x64.has_value() ? *enable_x64 : GetEnableX64(),
-            std::move(layout)));
+            std::move(layout), explicit_transfer_scope));
       },
-      nb::arg("aval"), nb::arg("sharding"), nb::arg("xs"), nb::arg("devices"),
-      nb::arg("committed") = true, nb::arg("force_copy") = false,
+      nb::arg("aval").none(), nb::arg("sharding"), nb::arg("xs"),
+      nb::arg("devices"), nb::arg("committed") = true,
+      nb::arg("force_copy") = false,
       nb::arg("host_buffer_semantics") =
           xla::PjRtClient::HostBufferSemantics::kImmutableZeroCopy,
       nb::arg("enable_x64").none() = std::nullopt,
-      nb::arg("layout").none() = std::nullopt);
+      nb::arg("layout").none() = std::nullopt,
+      nb::arg("explicit_transfer_scope") = false);
   m.def(
       "reorder_shards",
       [](PyArray x, nb::object dst_sharding,

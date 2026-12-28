@@ -1529,7 +1529,7 @@ def is_msan() -> bool: ...
 def is_tsan() -> bool: ...
 def is_sanitized() -> bool: ...
 def batched_device_put(
-    aval: object,
+    aval: object | None,
     sharding: object,
     xs: Sequence[object],
     devices: Sequence[Device],
@@ -1540,6 +1540,7 @@ def batched_device_put(
     layout: (
         jaxlib._hlo.Layout | None
     ) = ...,
+    explicit_transfer_scope: bool = ...,
 ) -> object: ...
 def reorder_shards(
     x: Array, dst_sharding: object, array_copy_semantics: ArrayCopySemantics

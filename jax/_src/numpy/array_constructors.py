@@ -193,9 +193,13 @@ def array(object: Any, dtype: DTypeLike | None = None, *, copy: bool = True,
         and isinstance(object.aval, core.ShapedArray)
     ):
       return lax._array_copy(object) if copy else object
-    if isinstance(object, (int, float, complex, np.number)):
-      return lax.stage(object)
-    if isinstance(object, np.ndarray) and not isinstance(object, np.ma.MaskedArray):
+    if isinstance(object, (int, float, complex, np.number)) or (
+        isinstance(object, np.ndarray)
+        and not isinstance(object, np.ma.MaskedArray)
+    ):
+      res = api._try_fast_array_constructor_put(object, force_copy=copy)
+      if res is not api._FAST_DP_FALLBACK:
+        return res
       return lax.stage(object)
 
   # check if the given dtype is compatible with JAX
@@ -434,14 +438,17 @@ def asarray(a: Any, dtype: DTypeLike | None = None, order: str | None = None,
     Array([2, 3, 5, 7], dtype=int32)
   """
   if (
-      type(a) is ArrayImpl
-      and dtype is None
+      dtype is None
       and order is None
       and copy is None
       and device is None
       and out_sharding is None
   ):
-    return a
+    if type(a) is ArrayImpl:
+      return a
+    res = api._try_fast_array_constructor_put(a, force_copy=False)
+    if res is not api._FAST_DP_FALLBACK:
+      return res
   if isinstance(a, core.Ref):
     raise util._ref_arg_error("jnp.asarray", a)
   # For copy=False, the array API specifies that we raise a ValueError if the input supports

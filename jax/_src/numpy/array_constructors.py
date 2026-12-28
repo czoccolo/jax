@@ -433,6 +433,15 @@ def asarray(a: Any, dtype: DTypeLike | None = None, order: str | None = None,
     >>> jnp.asarray(pybuffer)
     Array([2, 3, 5, 7], dtype=int32)
   """
+  if (
+      type(a) is ArrayImpl
+      and dtype is None
+      and order is None
+      and copy is None
+      and device is None
+      and out_sharding is None
+  ):
+    return a
   if isinstance(a, core.Ref):
     raise util._ref_arg_error("jnp.asarray", a)
   # For copy=False, the array API specifies that we raise a ValueError if the input supports

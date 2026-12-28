@@ -10978,5 +10978,95 @@ class EvalJaxprPrimitiveTest(jtu.JaxTestCase):
     self.assertAllClose(lin(jnp.float32(1.)), lin_ref(jnp.float32(1.)))
 
 
+class EagerDevicePutGetFastPathTest(jtu.JaxTestCase):
+
+  def test_device_put_array_single_and_pytree_fast_paths(self):
+    dev = jax.devices()[0]
+    sds = jax.sharding.make_single_device_sharding(dev)
+
+    x_uncomm = jax.device_put(np.arange(8, dtype=np.float32))
+    self.assertFalse(x_uncomm.is_fully_replicated and x_uncomm._committed)
+    self.assertIs(jax.device_put(x_uncomm), x_uncomm)
+
+    x_comm = jax.device_put(x_uncomm, device=dev)
+    self.assertTrue(x_comm._committed)
+    self.assertEqual(x_comm.sharding, sds)
+    self.assertIs(jax.device_put(x_comm, device=dev), x_comm)
+    self.assertIs(jax.device_put(x_comm, device=sds), x_comm)
+
+    # SingleDeviceSharding on uncommitted array commits without copying
+    x_comm_sds = jax.device_put(x_uncomm, device=sds)
+    self.assertTrue(x_comm_sds._committed)
+    self.assertEqual(x_comm_sds.sharding, sds)
+    self.assertArraysEqual(x_comm_sds, x_uncomm)
+
+    # may_alias=False must fall back and copy
+    x_copy = jax.device_put(x_comm, device=dev, may_alias=False)
+    self.assertIsNot(x_copy, x_comm)
+    self.assertArraysEqual(x_copy, x_comm)
+
+    # Multi-leaf PyTree (#16905 shape)
+    tree_uncomm = {f"k{i}": jax.device_put(np.full((4,), i, np.float32))
+                   for i in range(8)}
+    out_none = jax.device_put(tree_uncomm)
+    for k in tree_uncomm:
+      self.assertIs(out_none[k], tree_uncomm[k])
+
+    tree_comm = jax.device_put(tree_uncomm, device=dev)
+    for k in tree_comm:
+      self.assertTrue(tree_comm[k]._committed)
+      self.assertEqual(tree_comm[k].sharding, sds)
+      self.assertArraysEqual(tree_comm[k], tree_uncomm[k])
+
+    out_comm_again = jax.device_put(tree_comm, device=dev)
+    for k in tree_comm:
+      self.assertIs(out_comm_again[k], tree_comm[k])
+
+    # Mixed PyTree (ArrayImpl + np.ndarray) falls back cleanly
+    mixed = {"a": x_comm, "b": np.ones((4,), dtype=np.float32)}
+    mixed_out = jax.device_put(mixed, device=dev)
+    self.assertArraysEqual(mixed_out["a"], x_comm)
+    self.assertTrue(mixed_out["b"]._committed)
+    self.assertArraysEqual(mixed_out["b"], mixed["b"])
+
+    # Empty PyTree preserves structure
+    self.assertEqual(jax.device_put({}, device=dev), {})
+
+  def test_device_put_deleted_array_and_trace_fallback(self):
+    dev = jax.devices()[0]
+    x = jax.device_put(np.arange(4, dtype=np.float32), device=dev)
+    x.delete()
+    with self.assertRaises(RuntimeError):
+      jax.device_put(x, device=dev, may_alias=False)
+    with self.assertRaises(RuntimeError):
+      jax.device_put({"x": x}, device=dev, may_alias=False)
+
+    # Inside jit trace, fast path must not bypass tracing
+    @jax.jit
+    def f(a):
+      return jax.device_put(a, device=dev)
+
+    y = f(jnp.arange(4, dtype=np.float32))
+    self.assertArraysEqual(y, np.arange(4, dtype=np.float32))
+
+  def test_device_get_single_and_pytree_and_asarray_identity(self):
+    x = jax.device_put(np.arange(6, dtype=np.float32))
+    self.assertIs(jnp.asarray(x), x)
+
+    with jax.transfer_guard("disallow"):
+      # Explicit device_get must be allowed under transfer_guard("disallow")
+      got = jax.device_get(x)
+      self.assertIsInstance(got, np.ndarray)
+      self.assertArraysEqual(got, np.arange(6, dtype=np.float32))
+
+      tree = {f"k{i}": jax.device_put(np.full((4,), i, np.float32))
+              for i in range(8)}
+      got_tree = jax.device_get(tree)
+      self.assertEqual(set(got_tree.keys()), set(tree.keys()))
+      for i in range(8):
+        self.assertIsInstance(got_tree[f"k{i}"], np.ndarray)
+        self.assertArraysEqual(got_tree[f"k{i}"], np.full((4,), i, np.float32))
+
+
 if __name__ == '__main__':
   absltest.main(testLoader=jtu.JaxTestLoader())

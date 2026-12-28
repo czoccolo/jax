@@ -16,6 +16,7 @@ limitations under the License.
 #ifndef JAXLIB_CONFIG_H_
 #define JAXLIB_CONFIG_H_
 
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -70,6 +71,10 @@ class Config {
 // Returns the set of configuration values that should be included in the JIT
 // cache key.
 std::vector<nanobind::object> JitConfigs();
+
+// Returns a shared immutable snapshot of JitConfigs(), reusing the cached
+// snapshot when neither global nor thread-local configs have changed.
+std::shared_ptr<const std::vector<nanobind::object>> JitConfigsSnapshot();
 
 // The config names corresponding to JitConfigs(), for debugging.
 std::vector<std::string> JitConfigNames();

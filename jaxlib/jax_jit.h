@@ -156,7 +156,7 @@ struct CallSignature {
   // This is not the case for PMAP, and is set to `nullptr`.
   xla::PjRtDevice* device = nullptr;
 
-  std::vector<nanobind::object> configs;
+  std::shared_ptr<const std::vector<nanobind::object>> configs;
 
   // Cached hash of the signature. Must be filled in using `absl::HashOf` as
   // part of CallSignature construction. The hash computation happens in a C++

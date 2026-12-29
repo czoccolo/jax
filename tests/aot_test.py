@@ -782,6 +782,62 @@ class JaxAotTest(jtu.JaxTestCase):
     self.assertEmpty(fin.jaxpr.effects)
     self.assertLen(fin.jaxpr.outvars, 1)
 
+  def test_compiled_call_slot_kwargs_and_output_pytree_shapes(self):
+    self.assertIn('_call', jax.stages.Compiled.__slots__)
+
+    x = jnp.arange(4, dtype=jnp.float32)
+    y = jnp.ones(4, dtype=jnp.float32)
+
+    c_kw = jax.jit(lambda a, b=None: a + b).lower(x, b=y).compile()
+    self.assertArraysAllClose(c_kw(x, b=y), x + y)
+    self.assertArraysAllClose(c_kw(x, b=y), x + y)
+    with self.assertRaises(TypeError):
+      c_kw(x, y)
+
+    c_pos = jax.jit(lambda a, b: a + b).lower(x, y).compile()
+    self.assertArraysAllClose(c_pos(x, y), x + y)
+    self.assertArraysAllClose(c_pos(x, y), x + y)
+
+    # 1-element tuple and 1-key dict have num_leaves == 1 but num_nodes == 2
+    # and must still unflatten into their container types.
+    c_tuple1 = jax.jit(lambda a: (a + 1.0,)).lower(x).compile()
+    out_t = c_tuple1(x)
+    self.assertIsInstance(out_t, tuple)
+    self.assertLen(out_t, 1)
+    self.assertArraysAllClose(out_t[0], x + 1.0)
+
+    c_dict1 = jax.jit(lambda a: {'v': a * 2.0}).lower(x).compile()
+    out_d = c_dict1(x)
+    self.assertIsInstance(out_d, dict)
+    self.assertArraysAllClose(out_d['v'], x * 2.0)
+
+  def test_jit_config_snapshot_invalidation_global_and_thread_local(self):
+    trace_count = 0
+
+    @jax.jit
+    def rank_sensitive(a, b):
+      nonlocal trace_count
+      trace_count += 1
+      return a + b
+
+    v = jnp.ones((3,), dtype=jnp.float32)
+    m = jnp.ones((1, 3), dtype=jnp.float32)
+
+    with jax.numpy_rank_promotion('allow'):
+      self.assertEqual(rank_sensitive(v, m).shape, (1, 3))
+      self.assertEqual(rank_sensitive(v, m).shape, (1, 3))
+    self.assertEqual(trace_count, 1)
+
+    with jax.numpy_rank_promotion('raise'):
+      with self.assertRaises(ValueError):
+        rank_sensitive(v, m)
+    self.assertEqual(trace_count, 2)
+
+    # Reverting thread-local config hits the first compiled entry cleanly.
+    with jax.numpy_rank_promotion('allow'):
+      self.assertEqual(rank_sensitive(v, m).shape, (1, 3))
+    self.assertEqual(trace_count, 2)
+
 
 if __name__ == '__main__':
   absltest.main(testLoader=jtu.JaxTestLoader())

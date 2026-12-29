@@ -819,7 +819,14 @@ class Compiled(Stage):
   common API for querying properties of compiled computations across
   JAX's various compilation paths and backends.
   """
-  __slots__ = ["args_info", "out_tree", "_executable", "_no_kwargs", "_params"]
+  __slots__ = [
+      "args_info",
+      "out_tree",
+      "_executable",
+      "_no_kwargs",
+      "_params",
+      "_call",
+  ]
 
   # PyTree of ArgInfo, including dead args, but not const_args
   args_info: Any
@@ -827,6 +834,7 @@ class Compiled(Stage):
   _executable: Executable
   _no_kwargs: bool
   _params: CompiledCallParams
+  _call: Any
 
   def __init__(self, executable, const_args: list[ArrayLike],
                args_info, out_tree, no_kwargs=False, in_types=None, out_types=None):
@@ -1035,16 +1043,25 @@ class Compiled(Stage):
     return outs, out_flat, args_flat
 
   def __call__(self, *args, **kwargs):
-    if self._call is None:
-      self._call = self._executable.create_cpp_call(self._params)
-      if self._call is None:
+    call = self._call
+    if call is None:
+      call = self._executable.create_cpp_call(self._params)
+      if call is None:
         params = self._params._replace(
-            const_args=list(self._executable.shard_const_args(self._params.const_args)))
+            const_args=list(
+                self._executable.shard_const_args(self._params.const_args)
+            )
+        )
+
         def cpp_call_fallback(*args, **kwargs):
           outs, _, _ = Compiled.call(params, *args, **kwargs)
           return outs
-        self._call = cpp_call_fallback
-    return self._call(*args, **kwargs)
+
+        call = cpp_call_fallback
+      self._call = call
+    if not kwargs:
+      return call(*args)
+    return call(*args, **kwargs)
 
 # TODO(mattjj): de-dup with partial_eval.py
 def raise_lo_outs(hi_avals, lo_outs):

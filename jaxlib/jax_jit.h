@@ -144,10 +144,11 @@ struct CallSignature {
   absl::InlinedVector<PyArgSignature, 2> dynamic_arg_signatures;
 
   // The sharding of the jax.Array arguments.
-  std::vector<nanobind::object> dynamic_arg_shardings;
+  absl::InlinedVector<nanobind::object, 2> dynamic_arg_shardings;
 
   // The layout of the jax.Array arguments.
-  std::vector<std::shared_ptr<const xla::PjRtLayout>> dynamic_arg_layouts;
+  absl::InlinedVector<std::shared_ptr<const xla::PjRtLayout>, 2>
+      dynamic_arg_layouts;
 
   absl::InlinedVector<bool, 2> committed_args;
 

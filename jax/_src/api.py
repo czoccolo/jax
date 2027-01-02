@@ -2427,6 +2427,18 @@ def device_put(
   This function is always asynchronous, i.e. returns immediately without
   blocking the calling Python thread until any transfers are completed.
   """
+  if (
+      src is None
+      and donate is False
+      and (may_alias is None or isinstance(may_alias, bool))
+  ):
+    res = _try_fast_device_put(
+        x,
+        device,
+        force_copy=(may_alias is False),
+    )
+    if res is not _FAST_DP_FALLBACK:
+      return res
   with config.explicit_device_put_scope():
     x_flat, treedef = tree_flatten(x)
     x_avals = [shaped_abstractify(x) for x in x_flat]
@@ -2623,6 +2635,98 @@ def device_put_replicated(x: Any, devices: Sequence[xc.Device]):  # noqa: F811
     return tree_map(_device_put_replicated, x)
 
 
+_FAST_DP_FALLBACK = object()
+
+
+@util.cache(max_size=128, trace_context_in_key=False)
+def _cached_single_device_sharding(
+    dev: xc.Device,
+) -> sharding_impls.SingleDeviceSharding:
+  return sharding_impls.make_single_device_sharding(dev)
+
+
+def _resolve_single_device_target(
+    device: Any,
+) -> tuple[xc.Device, sharding_impls.SingleDeviceSharding, bool] | None:
+  """Resolves a uniform single-device target to (dev, sharding, committed)."""
+  if isinstance(device, xc.Device):
+    if device.process_index != device.client.process_index():
+      return None
+    return device, _cached_single_device_sharding(device), True
+  if type(device) is sharding_impls.SingleDeviceSharding:
+    if not device.is_fully_addressable:
+      return None
+    target_dev = device._device
+    default_sharding = _cached_single_device_sharding(target_dev)
+    if device._memory_kind != default_sharding._memory_kind:
+      return None
+    return target_dev, device, True
+  return None
+
+
+def _try_fast_array_device_put_leaf(
+    x: Any,
+    target_sharding: sharding_impls.SingleDeviceSharding | None,
+) -> Any:
+  """Fast path for a single ArrayImpl leaf with force_copy=False."""
+  if type(x) is not array.ArrayImpl:
+    return _FAST_DP_FALLBACK
+  x_sharding = x._sharding
+  if type(x_sharding) is not sharding_impls.SingleDeviceSharding:
+    return _FAST_DP_FALLBACK
+  if x.is_deleted():
+    return _FAST_DP_FALLBACK
+  if target_sharding is None:
+    return x
+  if x_sharding == target_sharding:
+    if x._committed:
+      return x
+    if not dtypes.issubdtype(x.aval.dtype, dtypes.extended):
+      return array.ArrayImpl(
+          x.aval, target_sharding, [x], committed=True, _skip_checks=True
+      )
+  return _FAST_DP_FALLBACK
+
+
+def _try_fast_device_put(
+    x: Any,
+    device: Any,
+    *,
+    force_copy: bool,
+) -> Any:
+  """Eager fast path for single-leaf and uniform-device pytree device_put."""
+  if force_copy or not core.trace_state_clean():
+    return _FAST_DP_FALLBACK
+
+  if device is None:
+    target_sharding = None
+  else:
+    resolved = _resolve_single_device_target(device)
+    if resolved is None:
+      return _FAST_DP_FALLBACK
+    _, target_sharding, _ = resolved
+
+  tp = type(x)
+  if tp is array.ArrayImpl:
+    return _try_fast_array_device_put_leaf(x, target_sharding)
+
+  if (
+      tp is np.ndarray
+      or tp in (int, float, bool, complex)
+      or isinstance(x, np.generic)
+  ):
+    return _FAST_DP_FALLBACK
+
+  leaves, treedef = tree_flatten(x)
+  out_leaves = []
+  for leaf in leaves:
+    res = _try_fast_array_device_put_leaf(leaf, target_sharding)
+    if res is _FAST_DP_FALLBACK:
+      return _FAST_DP_FALLBACK
+    out_leaves.append(res)
+  return tree_unflatten(treedef, out_leaves)
+
+
 # TODO(mattjj): consider revising
 def _device_get(x):
   if isinstance(x, core.Tracer):
@@ -2672,6 +2776,37 @@ def device_get(x: Any):
     - device_put_sharded
     - device_put_replicated
   """
+  if (
+      type(x) is array.ArrayImpl
+      and type(x._sharding) is sharding_impls.SingleDeviceSharding
+      and not dtypes.issubdtype(x.dtype, dtypes.extended)
+  ):
+    guard_state = config.guard_lib.thread_local_state()
+    prev_explicit = guard_state.explicit_device_get
+    guard_state.explicit_device_get = True
+    try:
+      return np.asarray(x)
+    finally:
+      guard_state.explicit_device_get = prev_explicit
+  if not isinstance(x, (array.ArrayImpl, core.Tracer, np.ndarray)):
+    leaves, treedef = tree_flatten(x)
+    if leaves and all(
+        type(leaf) is array.ArrayImpl
+        and type(leaf._sharding) is sharding_impls.SingleDeviceSharding
+        and not dtypes.issubdtype(leaf.dtype, dtypes.extended)
+        for leaf in leaves
+    ):
+      guard_state = config.guard_lib.thread_local_state()
+      prev_explicit = guard_state.explicit_device_get
+      guard_state.explicit_device_get = True
+      try:
+        if len(leaves) > 1:
+          for leaf in leaves:
+            if leaf._sharding._device.platform != "cpu":
+              leaf.copy_to_host_async()
+        return tree_unflatten(treedef, [np.asarray(leaf) for leaf in leaves])
+      finally:
+        guard_state.explicit_device_get = prev_explicit
   with config.explicit_device_get_scope():
     copy_to_host_async(x)
     return tree_map(_device_get, x)

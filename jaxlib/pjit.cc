@@ -1000,7 +1000,7 @@ absl::Status PjitFunction::ComputeCallSignature(
     }
   }
 
-  signature.configs = JitConfigs();
+  signature.configs = JitConfigsSnapshot();
   signature.cached_hash = absl::HashOf(signature);
 
   return absl::OkStatus();

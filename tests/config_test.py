@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import threading
+
 from absl.testing import absltest
 from absl.testing import parameterized
 import jax
@@ -51,6 +53,14 @@ jax_test_enum_config = config.enum_state(
     enum_values=['default', 'xxx', 'yyy'],
     default='default',
     help='Configuration only used for tests.',
+)
+
+jax_test_jit_key_config = config.bool_state(
+    name='jax_test_jit_key_config',
+    default=False,
+    help='Test config for JitConfigsSnapshot invalidation.',
+    include_in_jit_key=True,
+    include_in_trace_context=True,
 )
 
 
@@ -195,6 +205,61 @@ class ConfigTest(jtu.JaxTestCase):
     # Outside, it should be restored to True
     self.assertTrue(cfg.value)
 
+  def test_jit_config_snapshot_invalidation(self):
+    # Verify that mutating an include_in_jit_key config globally or via a
+    # thread-local context manager invalidates the cached JitConfigsSnapshot
+    # and triggers a jit cache miss rather than a stale hit.
+    cfg = jax_test_jit_key_config
+    traces = []
+
+    @jax.jit
+    def f(x):
+      traces.append(cfg.value)
+      return x + (1 if cfg.value else 0)
+
+    x = jax.numpy.int32(0)
+    self.assertEqual(int(f(x)), 0)
+    self.assertEqual(int(f(x)), 0)  # cache hit
+    self.assertEqual(traces, [False])
+
+    # Thread-local toggle must miss and retrace, then restore to cache hit.
+    with cfg(True):
+      self.assertEqual(int(f(x)), 1)
+      self.assertEqual(int(f(x)), 1)
+    self.assertEqual(traces, [False, True])
+    self.assertEqual(int(f(x)), 0)
+    self.assertEqual(traces, [False, True])
+
+    # Global toggle must invalidate cached snapshots on this thread too.
+    orig = cfg.value
+    try:
+      config.config.update('jax_test_jit_key_config', True)
+      self.assertEqual(int(f(x)), 1)
+      self.assertEqual(traces, [False, True])  # hits previously traced True
+      config.config.update('jax_test_jit_key_config', False)
+      self.assertEqual(int(f(x)), 0)
+    finally:
+      config.config.update('jax_test_jit_key_config', orig)
+
+    # Multi-threaded isolation: thread-local override in worker thread must not
+    # affect the main thread's cached snapshot.
+    worker_results = []
+    barrier = threading.Barrier(2)
+
+    def worker():
+      with cfg(True):
+        barrier.wait()
+        worker_results.append(int(f(x)))
+        barrier.wait()
+
+    t = threading.Thread(target=worker)
+    t.start()
+    barrier.wait()
+    main_val = int(f(x))
+    barrier.wait()
+    t.join()
+    self.assertEqual(main_val, 0)
+    self.assertEqual(worker_results, [1])
 
 
 if __name__ == '__main__':
